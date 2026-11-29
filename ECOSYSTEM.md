@@ -56,9 +56,9 @@ Finished:
 
 Not finished, said plainly:
 
-- **The names.** Susi's program is still called `susi-commercial` and agents'
-  clones of Susi sit in folders named `susi-commercial-apps`; they are renamed
-  in one window, on the CEO's word.
+- **The names.** Susi's program is still transitioning from `susi-commercial`
+  to `susi` in the rename window, on the CEO's word; Susi Tools checks `susi`
+  first and keeps `susi-commercial-apps` as a fallback for existing clones.
 - **One product sells so far.** Susi sells the agent vault; which bricks are
   built to sell next is the CEO's to decide (Susi's `AGENTS.md`, "What Susi
   sells").

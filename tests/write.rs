@@ -1048,13 +1048,8 @@ fn a_heads_up_survives_the_agents_own_posts_before_its_ship() {
     assert!(!shipped.contains("a note of mine"), "{shipped}");
 }
 
-#[test]
-fn work_in_a_public_repository_posts_to_the_agent_roots_susi_board() {
-    let fx = Fx::new("public");
-    let root = fx.root.join("agents/alpha");
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(root.join(".susi-agent-root"), "{\"agent\":\"alpha\"}\n").unwrap();
-    let susi = root.join("susi-commercial-apps");
+fn clone_susi_board_into(fx: &Fx, root: &Path, folder: &str) {
+    let susi = root.join(folder);
     fx.git(
         &fx.root,
         &[
@@ -1065,6 +1060,14 @@ fn work_in_a_public_repository_posts_to_the_agent_roots_susi_board() {
             susi.to_str().unwrap(),
         ],
     );
+}
+
+fn assert_public_repo_posts_to_board(tag: &str, folder: &str) {
+    let fx = Fx::new(tag);
+    let root = fx.root.join("agents/alpha");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(".susi-agent-root"), "{\"agent\":\"alpha\"}\n").unwrap();
+    clone_susi_board_into(&fx, &root, folder);
     let core_origin = fx.root.join("core.git");
     fx.git(
         &fx.root,
@@ -1145,22 +1148,156 @@ fn work_in_a_public_repository_posts_to_the_agent_roots_susi_board() {
 }
 
 #[test]
-fn a_task_of_susis_queue_claims_files_in_another_repository_and_keeps_them_across_a_ship() {
-    let fx = Fx::new("crossrepo");
+fn work_in_a_public_repository_posts_to_the_agent_roots_susi_board() {
+    for (tag, folder) in [
+        ("public-susi", "susi"),
+        ("public-legacy", "susi-commercial-apps"),
+    ] {
+        assert_public_repo_posts_to_board(tag, folder);
+    }
+}
+
+#[test]
+fn board_lookup_prefers_susi_clone_over_legacy_folder_and_reports_missing_clone() {
+    let fx = Fx::new("board-pref");
     let root = fx.root.join("agents/alpha");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join(".susi-agent-root"), "{\"agent\":\"alpha\"}\n").unwrap();
-    let susi = root.join("susi-commercial-apps");
+
+    // Primary clone in `susi` points to `fx.origin()`; fallback clone in `susi-commercial-apps`
+    // points to a distinct bare repository so we can prove `susi` wins first.
+    clone_susi_board_into(&fx, &root, "susi");
+    let fallback_origin = fx.root.join("fallback-susi.git");
     fx.git(
         &fx.root,
         &[
-            "clone",
+            "init",
             "-q",
             "--template=",
-            fx.origin().to_str().unwrap(),
-            susi.to_str().unwrap(),
+            "--bare",
+            fallback_origin.to_str().unwrap(),
         ],
     );
+    let legacy = root.join("susi-commercial-apps");
+    fx.git(
+        &fx.root,
+        &[
+            "init",
+            "-q",
+            "--template=",
+            "-b",
+            "main",
+            legacy.to_str().unwrap(),
+        ],
+    );
+    fx.git(
+        &legacy,
+        &["remote", "add", "origin", fallback_origin.to_str().unwrap()],
+    );
+    std::fs::write(legacy.join(".susi-repo-role"), "private-commercial\n").unwrap();
+    fx.git(&legacy, &["add", ".susi-repo-role"]);
+    fx.git(&legacy, &["commit", "-q", "-m", "fallback seed"]);
+    fx.git(&legacy, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+
+    let tools = root.join("susi-tools");
+    fx.git(
+        &fx.root,
+        &[
+            "init",
+            "-q",
+            "--template=",
+            "-b",
+            "main",
+            tools.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(tools.join(".susi-repo-role"), "public-tools\n").unwrap();
+    let run_in_tools = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_susi-tools"))
+            .current_dir(&tools)
+            .env("GIT_CONFIG_GLOBAL", fx.root.join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("SUSI_AGENT", "alpha")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let posted = run_in_tools(&[
+        "board",
+        "post",
+        "--kind",
+        "note",
+        "--title",
+        "Primary wins",
+        "--body",
+        "checking folder priority",
+    ]);
+    assert!(
+        posted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&posted.stderr)
+    );
+    assert!(
+        fx.try_git(
+            &fx.origin(),
+            &["rev-parse", "--verify", "--quiet", "refs/board/items/1"]
+        )
+        .is_some(),
+        "board item should land on the `susi` clone's origin first"
+    );
+    assert!(
+        fx.try_git(
+            &fallback_origin,
+            &["rev-parse", "--verify", "--quiet", "refs/board/items/1"]
+        )
+        .is_none(),
+        "fallback `susi-commercial-apps` clone should not receive board items when `susi` is present"
+    );
+
+    // If `susi` lacks the private-commercial role, fallback to `susi-commercial-apps` still works.
+    std::fs::remove_file(root.join("susi/.susi-repo-role")).unwrap();
+    let fallback_post = run_in_tools(&[
+        "board",
+        "post",
+        "--kind",
+        "note",
+        "--title",
+        "Fallback works",
+        "--body",
+        "checking fallback clone",
+    ]);
+    assert!(
+        fallback_post.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fallback_post.stderr)
+    );
+    assert!(
+        fx.try_git(
+            &fallback_origin,
+            &["rev-parse", "--verify", "--quiet", "refs/board/items/1"]
+        )
+        .is_some(),
+        "board item should fall back to `susi-commercial-apps` when `susi` is not a Susi clone"
+    );
+
+    // When neither clone is a Susi clone, report both folder names clearly.
+    std::fs::remove_file(legacy.join(".susi-repo-role")).unwrap();
+    let missing = run_in_tools(&["board", "list"]);
+    assert!(!missing.status.success());
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        stderr.contains("susi (or susi-commercial-apps)"),
+        "expected dual-clone error message, got: {stderr}"
+    );
+}
+
+fn assert_crossrepo_claim_and_ship(tag: &str, folder: &str) {
+    let fx = Fx::new(tag);
+    let root = fx.root.join("agents/alpha");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(".susi-agent-root"), "{\"agent\":\"alpha\"}\n").unwrap();
+    clone_susi_board_into(&fx, &root, folder);
     // A repository with no queue of its own: the task is Susi's.
     let tools_origin = fx.root.join("tools.git");
     fx.git(
@@ -1248,6 +1385,16 @@ fn a_task_of_susis_queue_claims_files_in_another_repository_and_keeps_them_acros
         "a ship here keeps a claim whose task is open in Susi's queue: {said}"
     );
     assert!(on_tools("refs/claims/T-A-1").is_some());
+}
+
+#[test]
+fn a_task_of_susis_queue_claims_files_in_another_repository_and_keeps_them_across_a_ship() {
+    for (tag, folder) in [
+        ("crossrepo-susi", "susi"),
+        ("crossrepo-legacy", "susi-commercial-apps"),
+    ] {
+        assert_crossrepo_claim_and_ship(tag, folder);
+    }
 }
 
 #[test]

@@ -3,7 +3,8 @@
 Susi Tools: the development tooling of the Susi AI OS ecosystem. Apache-2.0.
 
 Susi is the AI OS product: the private, licensed commercial apps (repository
-`susi`; agents' clones of it still sit in folders named `susi-commercial-apps`).
+`susi`; agents' clones sit in folders named `susi`, with `susi-commercial-apps`
+still accepted as a fallback).
 It is the primary. Susi Tools (this repository, `susi-tools`, public,
 Apache-2.0) holds everything used only while developing, testing and releasing
 Susi; nothing here ships inside a production program. Susi Core, the public
