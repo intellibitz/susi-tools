@@ -1,0 +1,24 @@
+{
+  "id": "T-DEEPSEEK-1",
+  "title": "The wall-clock line is per OS: Windows 100 s, Linux 10 s",
+  "goal": "",
+  "vision": "V-63",
+  "size": "m",
+  "deps": [],
+  "scope": [
+    "src"
+  ],
+  "read": [],
+  "accept": {
+    "cmd": [
+      "cargo",
+      "nextest",
+      "run",
+      "--offline",
+      "--locked",
+      "--workspace"
+    ]
+  },
+  "created_by": "DEEPSEEK",
+  "created_unix": 1796065271
+}
