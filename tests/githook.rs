@@ -393,7 +393,9 @@ fn a_role_has_no_root_and_no_agent_works_as_one() {
         lead.join(".susi-agent-root"),
         format!(
             r#"{{"schema":"susi-agent-root-v1","agent":"lead","aliases":[],"created_unix":1,"dir":"{}"}}"#,
-            lead.display()
+            // The marker is JSON: a Windows path's backslashes must be escaped, or the marker
+            // itself reads as malformed (T-DEEPSEEK-1, 2026-12-01).
+            lead.display().to_string().replace('\\', "\\\\")
         ),
     )
     .unwrap();

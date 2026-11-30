@@ -1019,17 +1019,26 @@ mod tests {
 
     #[test]
     fn only_a_run_over_the_line_with_every_gate_passing_is_measured_again() {
-        assert!(ok_outcome(23.5, None).measure_again(), "slow, all passing");
-        assert!(!ok_outcome(4.0, None).measure_again(), "inside the line");
-        assert!(!ok_outcome(10.0, None).measure_again(), "at the line");
-        let mut failing = ok_outcome(23.5, None);
+        assert!(
+            ok_outcome(LINE_SECONDS + 13.5, None).measure_again(),
+            "slow, all passing"
+        );
+        assert!(
+            !ok_outcome(LINE_SECONDS - 6.0, None).measure_again(),
+            "inside the line"
+        );
+        assert!(
+            !ok_outcome(LINE_SECONDS, None).measure_again(),
+            "at the line"
+        );
+        let mut failing = ok_outcome(LINE_SECONDS + 13.5, None);
         failing.gates[0].ok = false;
         assert!(
             !failing.measure_again(),
             "a failing gate is refused at once"
         );
         // Product-target Clippy's own phase is apart from the line, so it asks for nothing.
-        assert!(!ok_outcome(4.0, Some(45.0)).measure_again());
+        assert!(!ok_outcome(LINE_SECONDS - 6.0, Some(45.0)).measure_again());
     }
 
     /// The walks run apart, with their profile, and a profile matching nothing passes; fmt looks
@@ -1357,34 +1366,38 @@ mod tests {
         assert_eq!(lane_names(&cross_steps), ["clippy, every product target"]);
     }
 
-    /// Product-target Clippy does not count toward the 10-second line (T-CURSOR-2): cold rebuilds
+    /// Product-target Clippy does not count toward the wall-clock line (T-CURSOR-2): cold rebuilds
     /// of five triples took 38–40.5 s; the measured gate set is phase 1 only.
     #[test]
-    fn product_target_clippy_is_apart_from_the_ten_second_line() {
+    fn product_target_clippy_is_apart_from_the_wall_clock_line() {
         let under = ok_outcome(6.0, Some(40.5));
         assert!(under.gates_ok() && under.within_line() && under.passed());
         let rendered = under.render(Path::new("."));
-        assert!(rendered.contains("under the 10-second line"));
-        assert!(rendered.contains("cross and walks 40.5 s (apart from the 10-second line)"));
+        assert!(rendered.contains(&format!("under the {LINE_SECONDS:.0}-second line")));
+        assert!(rendered.contains(&format!(
+            "cross and walks 40.5 s (apart from the {LINE_SECONDS:.0}-second line)"
+        )));
     }
 
-    /// Over the 10-second line refuses even when every functional gate passed (T-CURSOR-1): a loud
+    /// Over the wall-clock line refuses even when every functional gate passed (T-CURSOR-1): a loud
     /// print alone used to exit 0 and let a ship through.
     #[test]
-    fn gates_refuse_a_run_over_the_ten_second_line() {
-        let under = ok_outcome(9.9, None);
+    fn gates_refuse_a_run_over_the_wall_clock_line() {
+        let under = ok_outcome(LINE_SECONDS - 0.1, None);
         assert!(under.gates_ok() && under.within_line() && under.passed());
         assert!(under.failures().is_empty());
         assert!(under
             .render(Path::new("."))
-            .contains("under the 10-second line"));
+            .contains(&format!("under the {LINE_SECONDS:.0}-second line")));
 
-        let over = ok_outcome(11.0, Some(2.0));
+        let over = ok_outcome(LINE_SECONDS + 1.0, Some(2.0));
         assert!(over.gates_ok() && !over.within_line() && !over.passed());
         let fails = over.failures();
         assert_eq!(fails.len(), 1);
         assert_eq!(fails[0].0, "speed");
-        assert!(fails[0].1.contains("OVER the 10-second line"));
+        assert!(fails[0]
+            .1
+            .contains(&format!("OVER the {LINE_SECONDS:.0}-second line")));
         let rendered = over.render(Path::new("."));
         let mut over = over;
         over.gates.push(Gate {
@@ -1409,7 +1422,7 @@ mod tests {
         for gate in &over.gates {
             assert!(said.contains(&format!("s  {}", gate.name)), "{said}");
         }
-        assert!(rendered.contains("OVER the 10-second line"));
+        assert!(rendered.contains(&format!("OVER the {LINE_SECONDS:.0}-second line")));
         assert!(rendered.contains("(refused)"));
     }
 

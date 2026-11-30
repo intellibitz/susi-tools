@@ -21,7 +21,13 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-/// Every warm operation an agent waits on must finish within this many seconds.
+/// Every warm operation an agent waits on must finish within this many seconds. The CEO set it
+/// per OS on 2026-12-01: "windows needs to be increased to 100s. linux keeps at 10s" — the
+/// Windows host starts its many processes almost one at a time, and Susi's suite outgrew ten
+/// seconds there, so the line is 100 s on Windows and 10 s everywhere else.
+#[cfg(windows)]
+pub const LINE_SECONDS: f64 = 100.0;
+#[cfg(not(windows))]
 pub const LINE_SECONDS: f64 = 10.0;
 
 const SCHEMA: &str = "susi-speed-report-v1";
@@ -859,11 +865,11 @@ mod tests {
     }
 
     #[test]
-    fn row_marks_under_and_over_the_ten_second_line() {
+    fn row_marks_under_and_over_the_wall_clock_line() {
         let under = finish_row(
             "fast",
             vec!["cargo".into()],
-            Duration::from_millis(10_000),
+            Duration::from_secs_f64(LINE_SECONDS),
             Ok((0, String::new())),
         );
         assert!(!under.over_line);
@@ -871,7 +877,7 @@ mod tests {
         let over = finish_row(
             "slow",
             vec!["cargo".into()],
-            Duration::from_millis(10_050),
+            Duration::from_secs_f64(LINE_SECONDS) + Duration::from_millis(50),
             Ok((0, String::new())),
         );
         assert!(over.over_line);
@@ -900,7 +906,7 @@ mod tests {
                 finish_row(
                     "slow step",
                     vec!["cargo".into(), "build".into()],
-                    Duration::from_millis(12_340),
+                    Duration::from_secs_f64(LINE_SECONDS) + Duration::from_millis(2_340),
                     Ok((0, String::new())),
                 ),
             ],

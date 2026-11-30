@@ -185,8 +185,10 @@ fn speed_table_times_every_operation_including_features() {
     assert!(out.contains("git fetch"), "{out}");
     assert!(out.contains("susi-tools workflow check"), "{out}");
     assert!(!out.contains("Cold (reported apart"), "{out}");
+    // The line is per OS (the CEO, 2026-12-01): 100 s on Windows, 10 s elsewhere.
+    let line = if cfg!(windows) { "100.0" } else { "10.0" };
     assert!(
-        out.contains("9 of 9 warm operations under the 10.0s line"),
+        out.contains(&format!("9 of 9 warm operations under the {line}s line")),
         "{out}"
     );
     assert_eq!(
