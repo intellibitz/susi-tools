@@ -351,6 +351,15 @@ pub fn has_passed_tree(repo: &crate::git::Repo, tree: &str) -> bool {
 }
 
 fn run_lanes(work: &Path, lanes: &[Vec<Step>]) -> Vec<Gate> {
+    // `SUSI_GATES_SERIAL=1` runs the lanes one after another instead of side by side: a host
+    // where the parallel lanes' cargo processes contend on the shared target and flake (the
+    // Windows laptop, 2026-12-02) gets the same gates, in order.
+    if std::env::var_os("SUSI_GATES_SERIAL").is_some_and(|v| v != "0") {
+        return lanes
+            .iter()
+            .flat_map(|lane| lane.iter().map(|s| run_step(work, s)))
+            .collect();
+    }
     std::thread::scope(|scope| {
         let handles: Vec<_> = lanes
             .iter()
