@@ -1,0 +1,26 @@
+{
+  "id": "T-DEEPSEEK-2",
+  "title": "A diverged Board ref does not fail the whole backup",
+  "goal": "",
+  "vision": "V-66",
+  "size": "s",
+  "deps": [],
+  "scope": [
+    "src"
+  ],
+  "read": [],
+  "accept": {
+    "cmd": [
+      "cargo",
+      "nextest",
+      "run",
+      "--offline",
+      "--locked",
+      "-p",
+      "susi-tools",
+      "backup"
+    ]
+  },
+  "created_by": "DEEPSEEK",
+  "created_unix": 1796167170
+}
