@@ -91,8 +91,22 @@ pub fn push(repo: &Repo, remote: &str, head: &str) -> Result<(), String> {
     let main = format!("{head}:refs/heads/main");
     let mut failed = Vec::new();
     for url in urls(repo) {
+        // The critical set first: `main`, the tags and the agents' and tasks' records. The Board
+        // refs go separately: a backup whose Board history diverged (an item its push got before
+        // the origin's moved) rejects them without failing the backup, because published history
+        // is never rewritten to line them up.
+        let critical: Vec<&str> = carried
+            .iter()
+            .copied()
+            .filter(|spec| !spec.starts_with("refs/board/"))
+            .collect();
+        let board: Vec<&str> = carried
+            .iter()
+            .copied()
+            .filter(|spec| spec.starts_with("refs/board/"))
+            .collect();
         let mut args = vec!["push", "--quiet", url.as_str(), main.as_str()];
-        args.extend(carried);
+        args.extend(&critical);
         let outcome = repo.read(&args);
         println!(
             "{} backup {url}: {}",
@@ -103,7 +117,19 @@ pub fn push(repo: &Repo, remote: &str, head: &str) -> Result<(), String> {
             }
         );
         if outcome.is_err() {
-            failed.push(url);
+            failed.push(url.clone());
+            continue;
+        }
+        if !board.is_empty() {
+            let mut board_args = vec!["push", "--quiet", url.as_str()];
+            board_args.extend(&board);
+            if let Err(why) = repo.read(&board_args) {
+                println!(
+                    "{} backup {url}: the Board refs were not pushed (their history diverged; \
+                     published history is never rewritten): {why}",
+                    crate::time::now_unix()
+                );
+            }
         }
     }
     if let Err(why) = fetched {
