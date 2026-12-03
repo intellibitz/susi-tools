@@ -39,7 +39,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-use crate::speed::{featured_packages, LINE_SECONDS};
+#[cfg(test)]
+use crate::speed::WINDOWS_LINE_SECONDS;
+use crate::speed::{featured_packages, line_seconds};
 
 mod copies;
 
@@ -72,7 +74,7 @@ impl Outcome {
 
     /// Phase-1 wall clock at or under the 10-second line.
     pub fn within_line(&self) -> bool {
-        self.seconds <= LINE_SECONDS
+        self.seconds <= line_seconds()
     }
 
     /// Ship and land only when every gate passed *and* phase 1 stayed inside the line (CEO,
@@ -119,7 +121,8 @@ impl Outcome {
     /// 12 s, and the answer said only the total).
     fn over_line(&self, load: Option<&str>) -> String {
         let mut text = format!(
-            "OVER the {LINE_SECONDS:.0}-second line in {:.1} s; fix it before any other work",
+            "OVER the {:.0}-second line in {:.1} s; fix it before any other work",
+            line_seconds(),
             self.seconds
         );
         let mut gates: Vec<&Gate> = self.gates.iter().collect();
@@ -135,14 +138,16 @@ impl Outcome {
 
     pub fn render(&self, work: &Path) -> String {
         let mut out = format!(
-            "gates for {}: {} gate(s) side by side in {:.1} s (line {LINE_SECONDS:.1} s)",
+            "gates for {}: {} gate(s) side by side in {:.1} s (line {:.1} s)",
             work.display(),
             self.gates.len(),
-            self.seconds
+            self.seconds,
+            line_seconds()
         );
         if let Some(cross) = self.cross_seconds {
             out.push_str(&format!(
-                "; cross and walks {cross:.1} s (apart from the {LINE_SECONDS:.0}-second line)"
+                "; cross and walks {cross:.1} s (apart from the {:.0}-second line)",
+                line_seconds()
             ));
         }
         out.push('\n');
@@ -165,13 +170,15 @@ impl Outcome {
         };
         let line = if self.within_line() {
             format!(
-                "{verdict}, in {:.1} s, under the {LINE_SECONDS:.0}-second line\n",
-                self.seconds
+                "{verdict}, in {:.1} s, under the {:.0}-second line\n",
+                self.seconds,
+                line_seconds()
             )
         } else {
             format!(
-                "{verdict}, in {:.1} s: OVER the {LINE_SECONDS:.0}-second line, a defect of the highest priority; fix it before any other work (refused)\n",
-                self.seconds
+                "{verdict}, in {:.1} s: OVER the {:.0}-second line, a defect of the highest priority; fix it before any other work (refused)",
+                self.seconds,
+                line_seconds()
             )
         };
         out.push_str(&line);
@@ -1045,25 +1052,25 @@ mod tests {
     #[test]
     fn only_a_run_over_the_line_with_every_gate_passing_is_measured_again() {
         assert!(
-            ok_outcome(LINE_SECONDS + 13.5, None).measure_again(),
+            ok_outcome(WINDOWS_LINE_SECONDS + 13.5, None).measure_again(),
             "slow, all passing"
         );
         assert!(
-            !ok_outcome(LINE_SECONDS - 6.0, None).measure_again(),
+            !ok_outcome(WINDOWS_LINE_SECONDS - 6.0, None).measure_again(),
             "inside the line"
         );
         assert!(
-            !ok_outcome(LINE_SECONDS, None).measure_again(),
+            !ok_outcome(WINDOWS_LINE_SECONDS, None).measure_again(),
             "at the line"
         );
-        let mut failing = ok_outcome(LINE_SECONDS + 13.5, None);
+        let mut failing = ok_outcome(WINDOWS_LINE_SECONDS + 13.5, None);
         failing.gates[0].ok = false;
         assert!(
             !failing.measure_again(),
             "a failing gate is refused at once"
         );
         // Product-target Clippy's own phase is apart from the line, so it asks for nothing.
-        assert!(!ok_outcome(LINE_SECONDS - 6.0, Some(45.0)).measure_again());
+        assert!(!ok_outcome(WINDOWS_LINE_SECONDS - 6.0, Some(45.0)).measure_again());
     }
 
     /// The walks run apart, with their profile, and a profile matching nothing passes; fmt looks
@@ -1398,9 +1405,9 @@ mod tests {
         let under = ok_outcome(6.0, Some(40.5));
         assert!(under.gates_ok() && under.within_line() && under.passed());
         let rendered = under.render(Path::new("."));
-        assert!(rendered.contains(&format!("under the {LINE_SECONDS:.0}-second line")));
+        assert!(rendered.contains(&format!("under the {WINDOWS_LINE_SECONDS:.0}-second line")));
         assert!(rendered.contains(&format!(
-            "cross and walks 40.5 s (apart from the {LINE_SECONDS:.0}-second line)"
+            "cross and walks 40.5 s (apart from the {WINDOWS_LINE_SECONDS:.0}-second line)"
         )));
     }
 
@@ -1408,21 +1415,21 @@ mod tests {
     /// print alone used to exit 0 and let a ship through.
     #[test]
     fn gates_refuse_a_run_over_the_wall_clock_line() {
-        let under = ok_outcome(LINE_SECONDS - 0.1, None);
+        let under = ok_outcome(WINDOWS_LINE_SECONDS - 0.1, None);
         assert!(under.gates_ok() && under.within_line() && under.passed());
         assert!(under.failures().is_empty());
         assert!(under
             .render(Path::new("."))
-            .contains(&format!("under the {LINE_SECONDS:.0}-second line")));
+            .contains(&format!("under the {WINDOWS_LINE_SECONDS:.0}-second line")));
 
-        let over = ok_outcome(LINE_SECONDS + 1.0, Some(2.0));
+        let over = ok_outcome(WINDOWS_LINE_SECONDS + 1.0, Some(2.0));
         assert!(over.gates_ok() && !over.within_line() && !over.passed());
         let fails = over.failures();
         assert_eq!(fails.len(), 1);
         assert_eq!(fails[0].0, "speed");
         assert!(fails[0]
             .1
-            .contains(&format!("OVER the {LINE_SECONDS:.0}-second line")));
+            .contains(&format!("OVER the {WINDOWS_LINE_SECONDS:.0}-second line")));
         let rendered = over.render(Path::new("."));
         let mut over = over;
         over.gates.push(Gate {
@@ -1447,7 +1454,7 @@ mod tests {
         for gate in &over.gates {
             assert!(said.contains(&format!("s  {}", gate.name)), "{said}");
         }
-        assert!(rendered.contains(&format!("OVER the {LINE_SECONDS:.0}-second line")));
+        assert!(rendered.contains(&format!("OVER the {WINDOWS_LINE_SECONDS:.0}-second line")));
         assert!(rendered.contains("(refused)"));
     }
 

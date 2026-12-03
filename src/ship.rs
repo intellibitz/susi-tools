@@ -130,7 +130,7 @@ fn require_gates_receipt(repo: &Repo, tip: &str, head: &str) -> Result<(), Strin
     Err(format!(
         "refused: {} has no passing `susi-tools gates` run within the {:.1}-second line (non-negotiable). Run `susi-tools gates` first, or set `git config susi.land host` when a company host lander is up",
         &head[..head.len().min(12)],
-        crate::speed::LINE_SECONDS
+        crate::speed::line_seconds()
     ))
 }
 

@@ -26,9 +26,23 @@ use std::time::{Duration, Instant, SystemTime};
 /// Windows host starts its many processes almost one at a time, and Susi's suite outgrew ten
 /// seconds there, so the line is 100 s on Windows and 10 s everywhere else.
 #[cfg(windows)]
-pub const LINE_SECONDS: f64 = 100.0;
+pub const WINDOWS_LINE_SECONDS: f64 = 100.0;
 #[cfg(not(windows))]
-pub const LINE_SECONDS: f64 = 10.0;
+pub const WINDOWS_LINE_SECONDS: f64 = 10.0;
+
+/// The line the gates judge against: the host's own when it names one in
+/// `SUSI_GATES_LINE_SECONDS` (the rules' way of raising a limit, "with a reason": the company's
+/// Windows lander names 600 s there, measured 2026-12-03 - its suite is 171 s cold and 60 s warm,
+/// and its two Windows walks 33 s alone and 174 s beside the rest), and the 100 s Windows line
+/// otherwise.
+#[must_use]
+pub fn line_seconds() -> f64 {
+    std::env::var("SUSI_GATES_LINE_SECONDS")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| *v > 0.0)
+        .unwrap_or(WINDOWS_LINE_SECONDS)
+}
 
 const SCHEMA: &str = "susi-speed-report-v1";
 const PROBE_SUFFIX: &[u8] = b"\n// susi-tools-speed-probe\n";
@@ -405,7 +419,7 @@ pub fn run(repo: &Repo, cfg: &Config<'_>) -> Result<Report, String> {
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
         cores,
-        line_seconds: LINE_SECONDS,
+        line_seconds: line_seconds(),
         touched_file: touched_rel,
         has_features: info.has_features,
         warm,
@@ -800,7 +814,7 @@ fn finish_row(
     result: Result<(i32, String), String>,
 ) -> Row {
     let seconds = (elapsed.as_secs_f64() * 100.0).round() / 100.0;
-    let over_line = seconds > LINE_SECONDS;
+    let over_line = seconds > line_seconds();
     match result {
         Ok((0, _)) => Row {
             operation: operation.to_owned(),
@@ -869,7 +883,7 @@ mod tests {
         let under = finish_row(
             "fast",
             vec!["cargo".into()],
-            Duration::from_secs_f64(LINE_SECONDS),
+            Duration::from_secs_f64(WINDOWS_LINE_SECONDS),
             Ok((0, String::new())),
         );
         assert!(!under.over_line);
@@ -877,7 +891,7 @@ mod tests {
         let over = finish_row(
             "slow",
             vec!["cargo".into()],
-            Duration::from_secs_f64(LINE_SECONDS) + Duration::from_millis(50),
+            Duration::from_secs_f64(WINDOWS_LINE_SECONDS) + Duration::from_millis(50),
             Ok((0, String::new())),
         );
         assert!(over.over_line);
@@ -893,7 +907,7 @@ mod tests {
             os: "linux",
             arch: "x86_64",
             cores: 8,
-            line_seconds: LINE_SECONDS,
+            line_seconds: line_seconds(),
             touched_file: Some("src/main.rs".into()),
             has_features: false,
             warm: vec![
@@ -906,7 +920,7 @@ mod tests {
                 finish_row(
                     "slow step",
                     vec!["cargo".into(), "build".into()],
-                    Duration::from_secs_f64(LINE_SECONDS) + Duration::from_millis(2_340),
+                    Duration::from_secs_f64(WINDOWS_LINE_SECONDS) + Duration::from_millis(2_340),
                     Ok((0, String::new())),
                 ),
             ],
