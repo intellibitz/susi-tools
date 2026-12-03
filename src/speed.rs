@@ -883,7 +883,7 @@ mod tests {
         let under = finish_row(
             "fast",
             vec!["cargo".into()],
-            Duration::from_secs_f64(WINDOWS_LINE_SECONDS),
+            Duration::from_secs_f64(line_seconds()),
             Ok((0, String::new())),
         );
         assert!(!under.over_line);
@@ -891,7 +891,7 @@ mod tests {
         let over = finish_row(
             "slow",
             vec!["cargo".into()],
-            Duration::from_secs_f64(WINDOWS_LINE_SECONDS) + Duration::from_millis(50),
+            Duration::from_secs_f64(line_seconds()) + Duration::from_millis(50),
             Ok((0, String::new())),
         );
         assert!(over.over_line);
@@ -920,7 +920,7 @@ mod tests {
                 finish_row(
                     "slow step",
                     vec!["cargo".into(), "build".into()],
-                    Duration::from_secs_f64(WINDOWS_LINE_SECONDS) + Duration::from_millis(2_340),
+                    Duration::from_secs_f64(line_seconds()) + Duration::from_millis(2_340),
                     Ok((0, String::new())),
                 ),
             ],

@@ -40,7 +40,7 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 #[cfg(test)]
-use crate::speed::WINDOWS_LINE_SECONDS;
+use crate::speed::line_seconds as live_line;
 use crate::speed::{featured_packages, line_seconds};
 
 mod copies;
@@ -1052,25 +1052,25 @@ mod tests {
     #[test]
     fn only_a_run_over_the_line_with_every_gate_passing_is_measured_again() {
         assert!(
-            ok_outcome(WINDOWS_LINE_SECONDS + 13.5, None).measure_again(),
+            ok_outcome(live_line() + 13.5, None).measure_again(),
             "slow, all passing"
         );
         assert!(
-            !ok_outcome(WINDOWS_LINE_SECONDS - 6.0, None).measure_again(),
+            !ok_outcome(live_line() - 6.0, None).measure_again(),
             "inside the line"
         );
         assert!(
-            !ok_outcome(WINDOWS_LINE_SECONDS, None).measure_again(),
+            !ok_outcome(live_line(), None).measure_again(),
             "at the line"
         );
-        let mut failing = ok_outcome(WINDOWS_LINE_SECONDS + 13.5, None);
+        let mut failing = ok_outcome(live_line() + 13.5, None);
         failing.gates[0].ok = false;
         assert!(
             !failing.measure_again(),
             "a failing gate is refused at once"
         );
         // Product-target Clippy's own phase is apart from the line, so it asks for nothing.
-        assert!(!ok_outcome(WINDOWS_LINE_SECONDS - 6.0, Some(45.0)).measure_again());
+        assert!(!ok_outcome(live_line() - 6.0, Some(45.0)).measure_again());
     }
 
     /// The walks run apart, with their profile, and a profile matching nothing passes; fmt looks
@@ -1405,9 +1405,10 @@ mod tests {
         let under = ok_outcome(6.0, Some(40.5));
         assert!(under.gates_ok() && under.within_line() && under.passed());
         let rendered = under.render(Path::new("."));
-        assert!(rendered.contains(&format!("under the {WINDOWS_LINE_SECONDS:.0}-second line")));
+        assert!(rendered.contains(&format!("under the {:.0}-second line", line_seconds())));
         assert!(rendered.contains(&format!(
-            "cross and walks 40.5 s (apart from the {WINDOWS_LINE_SECONDS:.0}-second line)"
+            "cross and walks 40.5 s (apart from the {:.0}-second line)",
+            line_seconds()
         )));
     }
 
@@ -1415,21 +1416,21 @@ mod tests {
     /// print alone used to exit 0 and let a ship through.
     #[test]
     fn gates_refuse_a_run_over_the_wall_clock_line() {
-        let under = ok_outcome(WINDOWS_LINE_SECONDS - 0.1, None);
+        let under = ok_outcome(line_seconds() - 0.1, None);
         assert!(under.gates_ok() && under.within_line() && under.passed());
         assert!(under.failures().is_empty());
         assert!(under
             .render(Path::new("."))
-            .contains(&format!("under the {WINDOWS_LINE_SECONDS:.0}-second line")));
+            .contains(&format!("under the {:.0}-second line", line_seconds())));
 
-        let over = ok_outcome(WINDOWS_LINE_SECONDS + 1.0, Some(2.0));
+        let over = ok_outcome(line_seconds() + 1.0, Some(2.0));
         assert!(over.gates_ok() && !over.within_line() && !over.passed());
         let fails = over.failures();
         assert_eq!(fails.len(), 1);
         assert_eq!(fails[0].0, "speed");
         assert!(fails[0]
             .1
-            .contains(&format!("OVER the {WINDOWS_LINE_SECONDS:.0}-second line")));
+            .contains(&format!("OVER the {:.0}-second line", line_seconds())));
         let rendered = over.render(Path::new("."));
         let mut over = over;
         over.gates.push(Gate {
@@ -1454,7 +1455,7 @@ mod tests {
         for gate in &over.gates {
             assert!(said.contains(&format!("s  {}", gate.name)), "{said}");
         }
-        assert!(rendered.contains(&format!("OVER the {WINDOWS_LINE_SECONDS:.0}-second line")));
+        assert!(rendered.contains(&format!("OVER the {:.0}-second line", line_seconds())));
         assert!(rendered.contains("(refused)"));
     }
 
