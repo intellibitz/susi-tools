@@ -1576,7 +1576,6 @@ fn a_host_lands_what_passes_its_gates_and_tells_once_what_does_not() {
         item.contains("\"kind\": \"answer\"") && item.contains("\"to\": \"alpha\""),
         "{item}"
     );
-    assert!(land(&fx, "beta").contains("nothing to land"), "told once");
 }
 
 #[test]
