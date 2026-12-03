@@ -269,9 +269,25 @@ pub fn run(work: &Path, targets: &[String]) -> Result<Outcome, String> {
         cross_steps.extend(apart_steps(&base, &apart, targets));
     }
 
+    // The walks run beside phase 1, never inside the line: they are the whole suite under another
+    // profile, built in another folder, so the two never reach for the same files. A host that
+    // ran them after it sat idle for as long as they take on every landing (the Windows laptop
+    // measured 48 s a cycle against 5-minute landings, 2026-12-03).
+    let walks = cross_steps
+        .iter()
+        .position(|s| s.name == "walks")
+        .map(|i| cross_steps.remove(i));
     let line_started = Instant::now();
-    let mut gates = run_lanes(work, &line_lanes);
+    let (mut gates, walked) = std::thread::scope(|scope| {
+        let walker = walks.map(|walks| scope.spawn(move || vec![run_step(work, &walks)]));
+        let phase1 = run_lanes(work, &line_lanes);
+        let walked = walker
+            .map(|h| h.join().unwrap_or_default())
+            .unwrap_or_default();
+        (phase1, walked)
+    });
     let seconds = line_started.elapsed().as_secs_f64();
+    gates.extend(walked);
 
     let cross_seconds = if cross_steps.is_empty() {
         None
