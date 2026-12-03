@@ -19,5 +19,12 @@
     ]
   },
   "created_by": "DEEPSEEK",
-  "created_unix": 1796269971
+  "created_unix": 1796269971,
+  "reuse": {
+    "searched": "The landing loop's skip rules (land.rs) and the lander's own susi-land-done record on this host",
+    "decision": "existing",
+    "source": "The landing keeps its shape; only the once-refused skip goes, because the gates judge every run afresh and a host can change under a commit",
+    "searched_done": true
+  }
 }
+

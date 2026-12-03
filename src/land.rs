@@ -102,7 +102,6 @@ pub fn land(repo: &Repo, remote: &str, targets: &[String]) -> Result<Option<Vec<
     let mut main = repo.read(&["rev-parse", MAIN])?.trim().to_owned();
     let listing = repo.read(&["for-each-ref", "--format=%(objectname) %(refname)", AGENTS])?;
     let done_path = git_dir.join("susi-land-done");
-    let done = std::fs::read_to_string(&done_path).unwrap_or_default();
     let mut outcomes = Vec::new();
     for line in listing.lines() {
         let Some((tip, name)) = line.trim().split_once(' ') else {
@@ -114,8 +113,13 @@ pub fn land(repo: &Repo, remote: &str, targets: &[String]) -> Result<Option<Vec<
             repo.try_read(&["merge-base", "--is-ancestor", a, b])
                 .is_some()
         };
-        // Already on main, or already told: nothing to do.
-        if ancestor(&tip, &main) || done.lines().any(|l| l.starts_with(&tip)) {
+        // Already on main: nothing to do. A commit refused once is not skipped: the refusal may
+        // have been the host's (the gates over a line the host has since raised, a busy machine),
+        // and skipping it left the same commit refused forever however the host changed - the
+        // company's Windows host shipped the same ref for an hour on 2026-12-03 and the lander
+        // never looked at it twice. The gates judge every run afresh; a commit that fails again
+        // is told again, and the ship that follows it is what a person acts on.
+        if ancestor(&tip, &main) {
             continue;
         }
         let outcome = if !ancestor(&main, &tip) {
