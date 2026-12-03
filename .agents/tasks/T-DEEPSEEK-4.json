@@ -19,5 +19,12 @@
     ]
   },
   "created_by": "DEEPSEEK",
-  "created_unix": 1796262308
+  "created_unix": 1796262308,
+  "reuse": {
+    "searched": "How the gates judge the line (speed.rs, gates.rs, ship.rs) and how a host may raise a limit with a reason",
+    "decision": "existing",
+    "source": "The line stays a constant everywhere it is met; a host names its own through the environment, which the rules' own way of raising a limit allows with a reason",
+    "searched_done": true
+  }
 }
+
