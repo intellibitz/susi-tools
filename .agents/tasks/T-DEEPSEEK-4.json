@@ -1,0 +1,23 @@
+{
+  "id": "T-DEEPSEEK-4",
+  "title": "A host names its own gate line, with its reason",
+  "goal": "",
+  "vision": "V-4",
+  "size": "m",
+  "deps": [],
+  "scope": [
+    "src"
+  ],
+  "read": [],
+  "accept": {
+    "cmd": [
+      "cargo",
+      "nextest",
+      "run",
+      "--offline",
+      "--locked"
+    ]
+  },
+  "created_by": "DEEPSEEK",
+  "created_unix": 1796262308
+}
