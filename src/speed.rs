@@ -24,18 +24,18 @@ use std::time::{Duration, Instant, SystemTime};
 /// Every warm operation an agent waits on must finish within this many seconds. The CEO set it
 /// per OS on 2026-12-01: "windows needs to be increased to 100s. linux keeps at 10s" — the
 /// Windows host starts its many processes almost one at a time, and Susi's suite outgrew ten
-/// seconds there, so it is 100 s on Windows. He raised the other hosts' line on
-/// 2026-12-05 with "raise the gate speed to 30s", so it is 30 s there.
+/// seconds there. On 2026-12-05 he raised the other hosts' line with "raise the gate speed to
+/// 30s" (30 s there) and raised Windows with "raise the gate time to 200s" (200 s here).
 #[cfg(windows)]
-pub const WINDOWS_LINE_SECONDS: f64 = 100.0;
+pub const WINDOWS_LINE_SECONDS: f64 = 200.0;
 #[cfg(not(windows))]
 pub const WINDOWS_LINE_SECONDS: f64 = 30.0;
 
 /// The line the gates judge against: the host's own when it names one in
 /// `SUSI_GATES_LINE_SECONDS` (the rules' way of raising a limit, "with a reason": the company's
 /// Windows lander names 600 s there, measured 2026-12-03 - its suite is 171 s cold and 60 s warm,
-/// and its two Windows walks 33 s alone and 174 s beside the rest), and the 100 s Windows line
-/// otherwise.
+/// and its two Windows walks 33 s alone and 174 s beside the rest), and the 200 s Windows line
+/// (30 s elsewhere) otherwise.
 #[must_use]
 pub fn line_seconds() -> f64 {
     std::env::var("SUSI_GATES_LINE_SECONDS")

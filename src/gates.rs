@@ -285,19 +285,21 @@ pub fn run(work: &Path, targets: &[String]) -> Result<Outcome, String> {
         .position(|s| s.name == "walks")
         .map(|i| cross_steps.remove(i));
     let line_started = Instant::now();
-    let (mut gates, walked) = std::thread::scope(|scope| {
+    let (mut gates, walked, seconds, walks_tail) = std::thread::scope(|scope| {
         let walker = walks.map(|walks| scope.spawn(move || vec![run_step(work, &walks)]));
         let phase1 = run_lanes(work, &line_lanes);
+        let seconds = line_started.elapsed().as_secs_f64();
+        let after_phase1 = Instant::now();
         let walked = walker
             .map(|h| h.join().unwrap_or_default())
             .unwrap_or_default();
-        (phase1, walked)
+        let walks_tail = (!walked.is_empty()).then(|| after_phase1.elapsed().as_secs_f64());
+        (phase1, walked, seconds, walks_tail)
     });
-    let seconds = line_started.elapsed().as_secs_f64();
     gates.extend(walked);
 
     let cross_seconds = if cross_steps.is_empty() {
-        None
+        walks_tail
     } else {
         let cross_started = Instant::now();
         // Each cross step in its own thread: host and customer use different folders.
@@ -320,7 +322,7 @@ pub fn run(work: &Path, targets: &[String]) -> Result<Outcome, String> {
                 .collect::<Vec<Gate>>()
         });
         gates.extend(cross_gates);
-        Some(cross_started.elapsed().as_secs_f64())
+        Some(walks_tail.unwrap_or(0.0) + cross_started.elapsed().as_secs_f64())
     };
 
     let copies = copies::report(work);
