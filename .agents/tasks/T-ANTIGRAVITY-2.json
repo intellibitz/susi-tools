@@ -1,0 +1,27 @@
+{
+  "id": "T-ANTIGRAVITY-2",
+  "title": "The Windows warm line is 200 seconds",
+  "goal": "",
+  "vision": "V-75",
+  "size": "s",
+  "deps": [],
+  "scope": [
+    "src/speed.rs",
+    "src/gates.rs",
+    "tests/speed.rs"
+  ],
+  "read": [],
+  "accept": {
+    "cmd": [
+      "cargo",
+      "nextest",
+      "run",
+      "--offline",
+      "--locked",
+      "--test",
+      "speed"
+    ]
+  },
+  "created_by": "ANTIGRAVITY",
+  "created_unix": 1796492414
+}
