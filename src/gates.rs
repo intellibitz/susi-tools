@@ -1007,14 +1007,18 @@ fn run_step(work: &Path, step: &Step) -> Gate {
 }
 
 /// The test threads a suite runs with on a machine of `cores`, unless `named` (the caller's
-/// `NEXTEST_TEST_THREADS`) says: twice the cores. Susi's tests wait on the programs they start
-/// (Git, its own program, stand-in agents) more than they compute, so as many threads as cores, as
-/// nextest gives, left those cores idle: on a cloud VM's 4 cores Susi's gates took 24.3 s with 4
-/// test threads, 18.4 s with 8 and 17.9 s with 16 (Susi's docs/speed.md, "The gates on a cloud
-/// VM's 4 cores"; T-CLOUDCLAUDE-1).
+/// `NEXTEST_TEST_THREADS`) says. On non-Windows hosts this is twice the cores: Susi's tests wait
+/// on the programs they start (Git, its own program, stand-in agents) more than they compute, so
+/// as many threads as cores left those cores idle (on a cloud VM's 4 cores Susi's gates took
+/// 24.3 s with 4 test threads, 18.4 s with 8 and 17.9 s with 16; T-CLOUDCLAUDE-1). On Windows,
+/// process creation serializes and 56 threads thrashes the host and triggers transient flakes
+/// (T-DEEPSEEK-6; measured again 2026-12-06), so the default is capped at 8 threads there.
 fn test_threads(cores: usize, named: Option<&std::ffi::OsStr>) -> Option<String> {
     match named {
         Some(_) => None,
+        #[cfg(windows)]
+        None => Some(cores.clamp(1, 8).to_string()),
+        #[cfg(not(windows))]
         None => Some(cores.max(1).saturating_mul(2).to_string()),
     }
 }
@@ -1348,9 +1352,18 @@ mod tests {
 
     #[test]
     fn each_suite_gets_twice_the_cores_unless_told() {
-        assert_eq!(test_threads(4, None).as_deref(), Some("8"));
-        assert_eq!(test_threads(28, None).as_deref(), Some("56"));
-        assert_eq!(test_threads(0, None).as_deref(), Some("2"));
+        #[cfg(windows)]
+        {
+            assert_eq!(test_threads(4, None).as_deref(), Some("4"));
+            assert_eq!(test_threads(28, None).as_deref(), Some("8"));
+            assert_eq!(test_threads(0, None).as_deref(), Some("1"));
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(test_threads(4, None).as_deref(), Some("8"));
+            assert_eq!(test_threads(28, None).as_deref(), Some("56"));
+            assert_eq!(test_threads(0, None).as_deref(), Some("2"));
+        }
         assert_eq!(test_threads(4, Some(std::ffi::OsStr::new("3"))), None);
     }
 
