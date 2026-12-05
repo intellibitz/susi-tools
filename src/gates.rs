@@ -1,10 +1,10 @@
-//! `susi-tools gates`: every gate an agent runs before a ship, side by side, inside the 10-second
+//! `susi-tools gates`: every gate an agent runs before a ship, side by side, inside the warm
 //! line (the CEO, 2026-11-24: "a non negotiable mandate would be 10s. if anything goes above that,
 //! it would be treated high priority and fixed immediately"). A run over the line is refused
 //! (non-zero exit), same as a failed gate (T-CURSOR-1). Run one after another, Susi's gates
 //! took 14.3 s; side by side, 6.6 s.
 //!
-//! **The 10-second wall (phase 1)** — three lanes, each in its own build folder (Cargo lets one
+//! **The warm wall (phase 1)** — three lanes, each in its own build folder (Cargo lets one
 //! build at a time use a folder, so steps sharing one across lanes wait on each other):
 //! - the whole suite (`cargo nextest run --workspace`), with the repository's nextest profile
 //!   `gates` when `.config/nextest.toml` names one;
@@ -15,7 +15,7 @@
 //!
 //! **Product-target Clippy (phase 2, apart)** — `cargo clippy --target …` for every `--target`
 //! named, host and customer builds side by side, with `SUSI_CROSS_CHECK=1`. A cold rebuild of
-//! five triples took **38–40.5 s** on CachyOS (T-CURSOR-2): unfit for the 10-second wall. It
+//! five triples took **38–40.5 s** on CachyOS (T-CURSOR-2): unfit for the wall as it stood. It
 //! still must pass, and its wall is printed, but it does not count toward the line (the mandate's
 //! measured gate set is phase 1). Keep `CARGO_TARGET_DIR` warm so phase 2 stays a second or two.
 //!
@@ -55,10 +55,10 @@ pub struct Gate {
     pub tail: String,
 }
 
-/// Every gate, and how long the 10-second wall and the cross phase took.
+/// Every gate, and how long the warm wall and the cross phase took.
 pub struct Outcome {
     pub gates: Vec<Gate>,
-    /// Phase 1 wall clock (suites + native lints): the 10-second line.
+    /// Phase 1 wall clock (suites + native lints): the host's warm line.
     pub seconds: f64,
     /// Phase 2 wall clock for cross Clippy, walks and nested workspaces. `None` when all are absent.
     pub cross_seconds: Option<f64>,
@@ -72,7 +72,7 @@ impl Outcome {
         self.gates.iter().all(|g| g.ok)
     }
 
-    /// Phase-1 wall clock at or under the 10-second line.
+    /// Phase-1 wall clock at or under the host's warm line.
     pub fn within_line(&self) -> bool {
         self.seconds <= line_seconds()
     }
@@ -229,7 +229,7 @@ pub fn run_warm(work: &Path, targets: &[String]) -> Result<(Outcome, Option<f64>
 }
 
 /// Runs every gate of the Cargo checkout at `work`. Phase 1 times the suites and native lints
-/// against the 10-second line. Phase 2 times cross Clippy, walks and nested workspaces separately.
+/// against the host's warm line. Phase 2 times cross Clippy, walks and nested workspaces separately.
 pub fn run(work: &Path, targets: &[String]) -> Result<Outcome, String> {
     if !work.join("Cargo.toml").is_file() {
         return Err(format!("not a Cargo checkout: {}", work.display()));
@@ -334,7 +334,7 @@ pub fn run(work: &Path, targets: &[String]) -> Result<Outcome, String> {
     Ok(outcome)
 }
 
-/// Local ref namespace storing trees whose `susi-tools gates` passed inside the 10-second line.
+/// Local ref namespace storing trees whose `susi-tools gates` passed inside the host's warm line.
 pub const GATED_PREFIX: &str = "refs/susi-tools/gated/";
 
 /// Records (when `passed` is true) or revokes (when `passed` is false) the passing-gates receipt
@@ -360,7 +360,7 @@ pub fn record_tree_receipt(work: &Path, passed: bool) {
     }
 }
 
-/// Whether `tree` has a passing under-10s `susi-tools gates` receipt in `repo`.
+/// Whether `tree` has a passing under-the-line `susi-tools gates` receipt in `repo`.
 pub fn has_passed_tree(repo: &crate::git::Repo, tree: &str) -> bool {
     !tree.is_empty()
         && repo
@@ -860,7 +860,7 @@ struct Plan {
     cross_steps: Vec<Step>,
 }
 
-/// Phase-1 lanes (10-second line) and phase-2 cross steps (apart).
+/// Phase-1 lanes (the warm line) and phase-2 cross steps (apart).
 fn plan(
     base: &Path,
     featured: Option<&[String]>,
@@ -888,7 +888,7 @@ fn plan(
     });
     if let Some(packages) = featured {
         // Suite then native Clippy in one folder: Clippy reuses the suite's build (T-CURSOR-3).
-        // Product-target Clippy stays phase 2 so it cannot sum into the 10-second wall.
+        // Product-target Clippy stays phase 2 so it cannot sum into the warm wall.
         customer_lane.push(Step {
             name: "tests, no default features",
             args: customer_suite_args(packages, profiles.no_default),

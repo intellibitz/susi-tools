@@ -155,7 +155,7 @@ pub fn land(repo: &Repo, remote: &str, targets: &[String]) -> Result<Option<Vec<
                     },
                 }
             } else {
-                // Functional gate failure or wall clock over the 10-second line (refused).
+                // Functional gate failure or wall clock over the warm line (refused).
                 Outcome::Failed {
                     agent_ref,
                     tip: tip.clone(),

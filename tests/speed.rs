@@ -185,8 +185,9 @@ fn speed_table_times_every_operation_including_features() {
     assert!(out.contains("git fetch"), "{out}");
     assert!(out.contains("susi-tools workflow check"), "{out}");
     assert!(!out.contains("Cold (reported apart"), "{out}");
-    // The line is per OS (the CEO, 2026-12-01): 100 s on Windows, 10 s elsewhere.
-    let line = if cfg!(windows) { "100.0" } else { "10.0" };
+    // The line is per OS (the CEO, 2026-12-01, raised again on 2026-12-05): 100 s on
+    // Windows, 30 s elsewhere.
+    let line = if cfg!(windows) { "100.0" } else { "30.0" };
     assert!(
         out.contains(&format!("9 of 9 warm operations under the {line}s line")),
         "{out}"
@@ -217,7 +218,7 @@ impl WorkspaceFixture {
     }
 }
 
-/// `gates` (the CEO, 2026-11-24: the 10-second line is non-negotiable): every gate before a ship,
+/// `gates` (the CEO, 2026-11-24: the warm line is non-negotiable): every gate before a ship,
 /// side by side; the suite without default features only for the packages that have features,
 /// in its own target folder, so the two builds never overwrite each other's binaries.
 #[test]

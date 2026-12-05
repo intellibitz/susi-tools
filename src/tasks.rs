@@ -530,7 +530,7 @@ pub fn brief(record: &Json, repository: &str, vision: Option<&str>) -> String {
    its `reuse` field, committed alone first.
 4. Make the check pass, changing only those paths; commit small, each message ending with the
    trailer `Task: {id}`.
-5. Run the gates, inside the 10-second line: in Susi, the command AGENTS.md gives (\"Working
+5. Run the gates, inside the warm line: in Susi, the command AGENTS.md gives (\"Working
    here\", step 6, with its five --target flags); in Susi Tools, `susi-tools gates` alone (it is
    built for Linux only). Then `susi-tools ship`, and read what it prints for you; when main has
    moved, merge it, test, ship again.

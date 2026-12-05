@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `susi-tools speed [--repo <path>] [--cold] [--json]`: time a Cargo checkout's everyday
-//! operations against the 10-second warm line, portably across Linux, macOS and Windows.
+//! operations against the warm line, portably across Linux, macOS and Windows.
 //!
 //! Warm rows measure with caches filled:
 //! - `cargo build --workspace --offline --locked`, nothing changed and after touching one file;
@@ -24,11 +24,12 @@ use std::time::{Duration, Instant, SystemTime};
 /// Every warm operation an agent waits on must finish within this many seconds. The CEO set it
 /// per OS on 2026-12-01: "windows needs to be increased to 100s. linux keeps at 10s" — the
 /// Windows host starts its many processes almost one at a time, and Susi's suite outgrew ten
-/// seconds there, so the line is 100 s on Windows and 10 s everywhere else.
+/// seconds there, so it is 100 s on Windows. He raised the other hosts' line on
+/// 2026-12-05 with "raise the gate speed to 30s", so it is 30 s there.
 #[cfg(windows)]
 pub const WINDOWS_LINE_SECONDS: f64 = 100.0;
 #[cfg(not(windows))]
-pub const WINDOWS_LINE_SECONDS: f64 = 10.0;
+pub const WINDOWS_LINE_SECONDS: f64 = 30.0;
 
 /// The line the gates judge against: the host's own when it names one in
 /// `SUSI_GATES_LINE_SECONDS` (the rules' way of raising a limit, "with a reason": the company's
@@ -94,7 +95,7 @@ impl Report {
         self.warm.iter().filter(|row| !row.ok).count()
     }
 
-    /// True when every warm operation passed within the 10-second line and any cold build passed.
+    /// True when every warm operation passed within the host's warm line and any cold build passed.
     pub fn passed(&self) -> bool {
         self.warm.iter().all(|row| row.ok && !row.over_line) && self.cold.iter().all(|row| row.ok)
     }
@@ -296,7 +297,7 @@ pub fn run(repo: &Repo, cfg: &Config<'_>) -> Result<Report, String> {
 
     // 2. Touch one source file, time `cargo build`, and always restore byte for byte; then the
     // suites and the lints run side by side, as `susi-tools gates` runs them (the CEO, 2026-11-24:
-    // the 10-second line is non-negotiable; one after another they took 17.7 s). Each time is so
+    // the warm line is non-negotiable; one after another they took 17.7 s). Each time is so
     // measured under the others' load: an upper bound.
     if let (Some(touch_path), Some(rel)) = (&info.touch_file, &touched_rel) {
         let row = {

@@ -4,7 +4,7 @@
 //! merged by the agent, who resolves what the merge needs, and then ships again.
 //!
 //! In a clone set for landing (`git config susi.land host`: a cloud agent's, whose machine is too
-//! small for the gates inside the 10-second line) the same work goes to `refs/agents/<agent>`
+//! small for the gates inside the warm line) the same work goes to `refs/agents/<agent>`
 //! instead, for a company host to gate and land (`land`, the CEO, 2026-11-24: "Company host
 //! lands it").
 
@@ -97,7 +97,7 @@ pub fn ship(repo: &Repo, remote: &str, agent: &str) -> Result<Shipped, String> {
     })
 }
 
-/// Direct ships to `main` on a Cargo repository must hold a passing under-10s `susi-tools gates`
+/// Direct ships to `main` on a Cargo repository must hold a passing under-the-line `susi-tools gates`
 /// receipt on `head`'s tree, except pure `.agents/tasks/*` queue commits (`tasks add`, `start`,
 /// `close`, `finish`).
 fn require_gates_receipt(repo: &Repo, tip: &str, head: &str) -> Result<(), String> {

@@ -86,7 +86,7 @@ Board, tasks and claims); the rules below are this repository's own.
     `tasks close` (runs the acceptance and, only if it passes, commits the
     record's removal), `tasks finish` (close, then ship) and `ship` (committed
     work only, a fast-forward of `main`, refused on a Cargo repository when
-    non-task files changed without a passing under-10s `gates` receipt on
+    non-task files changed without a passing under-the-line `gates` receipt on
     `HEAD`'s tree unless `susi.land` is `host`, then Landed on the Board; then every
     Board item addressed to you not yet shown, as `workflow check` prints
     them; renews your claim, or releases it when
@@ -107,7 +107,7 @@ Board, tasks and claims); the rules below are this repository's own.
     source file, `cargo nextest run`, and with `--no-default-features` for the
     packages that have features, `cargo clippy --workspace --all-targets -- -D
     warnings`, `cargo fmt --all --check`, `git status`, `git fetch` and
-    `susi-tools workflow check`) against the 10-second line, in plain Rust with
+    `susi-tools workflow check`) against the warm line, in plain Rust with
     no shell or PowerShell, restoring the touched file byte for byte even when
     a step fails. The suites and the lints are timed side by side, as `gates`
     runs them, so each time is an upper bound and `speed` itself stays inside
@@ -115,7 +115,7 @@ Board, tasks and claims); the rules below are this repository's own.
     also times a build after `cargo clean` in a throwaway target directory,
     reported apart. Replaces the retired `scripts/speed-report.ps1`.
   - **Landing:** a clone set with `git config susi.land host` (a cloud
-    agent's, whose machine is too small for the gates inside the 10-second
+    agent's, whose machine is too small for the gates inside the warm
     line: 4 cores took 37.6 s for Susi's, a company host 6.6 s) ships to
     `refs/agents/<agent>` instead of `main`, posts a request on the Board, and
     may claim the task its own unlanded work records. `land [--target
@@ -127,7 +127,7 @@ Board, tasks and claims); the rules below are this repository's own.
     where it is and its agent is told on the Board, once a commit (the CEO,
     2026-11-24: "Company host lands it").
   - **Gates:** `gates [--target <triple>]...` runs every gate before a ship.
-    **Phase 1** (the 10-second line, refused when over) is three lanes: the
+    **Phase 1** (the warm line, refused when over) is three lanes: the
     whole suite with nextest profile `gates` when `.config/nextest.toml` names
     one; the featured packages' suite then native Clippy with
     `--no-default-features` in `<target>/no-default-features`; and host
@@ -150,15 +150,15 @@ Board, tasks and claims); the rules below are this repository's own.
     Clippy also checks every member and all its targets for each requested
     triple, offline and locked, with `SUSI_CROSS_CHECK=1` and warnings denied.
     All phase-2 checks must pass. Their elapsed time is printed separately from
-    the 10-second line (cold five-triple rebuilds took 38–40 s, T-CURSOR-2).
+    the warm line (cold five-triple rebuilds took 38–40 s, T-CURSOR-2).
     Each suite runs with twice the cores as test
     threads and without nextest's double spawn (`NEXTEST_TEST_THREADS`,
     `NEXTEST_DOUBLE_SPAWN=0`, unless the caller sets them; T-CLOUDCLAUDE-7).
     It names each
     gate's time, records `refs/susi-tools/gated/<tree>` when every gate passes
-    inside the 10-second line (revoking it otherwise) so a direct `ship` to
+    inside the warm line (revoking it otherwise) so a direct `ship` to
     `main` requires a passing run, and refuses when phase 1 is over the
-    10-second line (the CEO, 2026-11-24: "a non negotiable mandate would be 10s").
+    warm line (the CEO, 2026-11-24: "a non negotiable mandate would be 10s").
     The line is for the gates warm: a run in which every gate passed and only
     the clock was over is measured once more before it is refused, since a
     first run after an edit, or on a tip just checked out, also compiles,
