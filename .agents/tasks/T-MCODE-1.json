@@ -1,0 +1,31 @@
+{
+  "id": "T-MCODE-1",
+  "title": "The warm line is 30 seconds",
+  "goal": "Raise the warm gates line on Linux and macOS from 10 s to 30 s, keeping Windows at 100 s and keeping SUSI_GATES_LINE_SECONDS working",
+  "vision": "V-75",
+  "size": "m",
+  "deps": [],
+  "scope": [
+    "src",
+    "tests",
+    "README.md"
+  ],
+  "read": [],
+  "accept": {
+    "cmd": [
+      "cargo",
+      "test",
+      "--offline",
+      "--test",
+      "speed"
+    ]
+  },
+  "created_by": "MCODE",
+  "created_unix": 1796485000,
+  "reuse": {
+    "searched": "src/speed.rs (WINDOWS_LINE_SECONDS and the line_seconds override), src/gates.rs, src/ship.rs, src/tasks.rs, src/land.rs, tests/speed.rs and README.md for every statement of the line",
+    "decision": "existing",
+    "source": "The constant and the override already existed; the change moves one figure and de-numbers the copy so the next move touches one place"
+  },
+  "note": "Committed first as 2a25b7c under a trailer naming T-MCODE-19, a task of the Susi clone that records different work; this record and the follow-up commit give that change its own trace."
+}
