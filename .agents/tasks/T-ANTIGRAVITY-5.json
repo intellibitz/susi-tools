@@ -1,0 +1,25 @@
+{
+  "id": "T-ANTIGRAVITY-5",
+  "title": "Fix lander Board spam and optimize gates, copies, CLI and hooks",
+  "goal": "",
+  "vision": "V-69",
+  "size": "s",
+  "deps": [],
+  "scope": [
+    "Cargo.toml",
+    "src",
+    "tests"
+  ],
+  "read": [],
+  "accept": {
+    "cmd": [
+      "cargo",
+      "nextest",
+      "run",
+      "--offline",
+      "--locked"
+    ]
+  },
+  "created_by": "ANTIGRAVITY",
+  "created_unix": 1796682681
+}
