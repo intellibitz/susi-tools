@@ -34,6 +34,7 @@
 
 use crate::git::Repo;
 use crate::hooks::{self, Stop};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// A staged or pushed blob this large is refused when new, and advised about when it changes.
@@ -240,39 +241,35 @@ fn staged_files(repo: &Repo) -> Result<Vec<Staged>, String> {
 }
 
 /// `(file, line)` for every added line of a zero-context diff, leaving out vendored upstream
-/// code and test fixtures, which stay as their authors wrote them.
-fn added_lines(diff: &str) -> Vec<(String, String)> {
-    let mut file = String::new();
+/// code and test fixtures, which stay as their authors wrote them. Borrows directly from `diff`.
+fn added_lines(diff: &str) -> Vec<(&str, &str)> {
+    let mut file = "";
     let mut skip = false;
     let mut lines = Vec::new();
     for line in diff.lines() {
         if let Some(path) = line.strip_prefix("+++ ") {
-            file = path.strip_prefix("b/").unwrap_or(path).to_owned();
+            file = path.strip_prefix("b/").unwrap_or(path);
             skip = file.starts_with("vendor/")
                 || file.contains("/vendor/")
                 || file.contains("/tests/fixtures/");
         } else if let Some(text) = line.strip_prefix('+') {
             if !skip {
-                lines.push((file.clone(), text.to_owned()));
+                lines.push((file, text));
             }
         }
     }
     lines
 }
 
-fn check_added_lines(
-    lines: &[(String, String)],
-    token_prefixes: &[String],
-    refusals: &mut Refusals,
-) {
-    let mut secrets = Vec::new();
-    let mut debug = Vec::new();
-    for (file, line) in lines {
-        if secret_shaped(line, token_prefixes) && !secrets.contains(file) {
-            secrets.push(file.clone());
+fn check_added_lines(lines: &[(&str, &str)], token_prefixes: &[String], refusals: &mut Refusals) {
+    let mut secrets: Vec<&str> = Vec::new();
+    let mut debug: Vec<&str> = Vec::new();
+    for &(file, line) in lines {
+        if secret_shaped(line, token_prefixes) && !secrets.contains(&file) {
+            secrets.push(file);
         }
-        if file.ends_with(".rs") && has_dbg(line) && !debug.contains(file) {
-            debug.push(file.clone());
+        if file.ends_with(".rs") && has_dbg(line) && !debug.contains(&file) {
+            debug.push(file);
         }
     }
     if !secrets.is_empty() {
@@ -308,15 +305,39 @@ pub fn secret_shaped(line: &str, token_prefixes: &[String]) -> bool {
     let alnum = |c: char| c.is_ascii_alphanumeric();
     let token = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '_' | '-');
     let upper_digit = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit();
-    let licence = token_prefixes.iter().any(|prefix| {
-        run_after(line, &format!("{prefix}."), token, 40)
-            || run_after(line, &format!("{prefix}:"), token, 40)
-    });
+    let licence = token_prefixes
+        .iter()
+        .any(|prefix| run_after_sep(line, prefix, token, 40));
     licence
         || run_after(line, "ghp_", alnum, 36)
         || run_after(line, "github_pat_", |c| alnum(c) || c == '_', 40)
         || run_after(line, "sk-ant-", |c| alnum(c) || c == '_' || c == '-', 30)
         || run_after(line, "AKIA", upper_digit, 16)
+}
+
+/// Whether `prefix` followed by `.` or `:` appears in `line`, followed by at least `min`
+/// characters of `class`, without per-line `format!` heap allocations.
+fn run_after_sep(line: &str, prefix: &str, class: impl Fn(char) -> bool, min: usize) -> bool {
+    if prefix.is_empty() {
+        return false;
+    }
+    let mut rest = line;
+    while let Some(at) = rest.find(prefix) {
+        let after = &rest[at + prefix.len()..];
+        if matches!(after.as_bytes().first(), Some(b'.' | b':'))
+            && after[1..]
+                .chars()
+                .take_while(|c| class(*c))
+                .take(min)
+                .count()
+                == min
+        {
+            return true;
+        }
+        let step = rest[at..].chars().next().map_or(1, char::len_utf8);
+        rest = &rest[at + step..];
+    }
+    false
 }
 
 /// Whether some `prefix` in `line` is followed by at least `min` characters of `class`.
@@ -325,8 +346,9 @@ fn run_after(line: &str, prefix: &str, class: impl Fn(char) -> bool, min: usize)
         line[at + prefix.len()..]
             .chars()
             .take_while(|c| class(*c))
+            .take(min)
             .count()
-            >= min
+            == min
     })
 }
 
@@ -346,6 +368,7 @@ pub fn has_dbg(line: &str) -> bool {
 fn formatting(repo: &Repo, staged: &[Staged]) -> Result<(), Stop> {
     let work = repo.work_tree()?;
     let mut by_edition: Vec<(String, Vec<PathBuf>)> = Vec::new();
+    let mut edition_cache: HashMap<PathBuf, String> = HashMap::new();
     for file in staged {
         if !file.path.ends_with(".rs")
             || file.path.starts_with("vendor/")
@@ -357,7 +380,7 @@ fn formatting(repo: &Repo, staged: &[Staged]) -> Result<(), Stop> {
         if !path.is_file() {
             continue;
         }
-        let edition = edition_of(work, &file.path);
+        let edition = edition_of_cached(work, &file.path, &mut edition_cache);
         match by_edition.iter_mut().find(|(e, _)| *e == edition) {
             Some((_, files)) => files.push(path),
             None => by_edition.push((edition, vec![path])),
@@ -388,10 +411,20 @@ fn formatting(repo: &Repo, staged: &[Staged]) -> Result<(), Stop> {
     ))
 }
 
-/// The edition named by the nearest `Cargo.toml` above `path` that names one (2021 otherwise).
-fn edition_of(work: &Path, path: &str) -> String {
+/// The edition named by the nearest `Cargo.toml` above `path` that names one (2021 otherwise),
+/// caching each visited relative directory so `Cargo.toml` is parsed at most once per crate across
+/// staged files.
+fn edition_of_cached(work: &Path, path: &str, cache: &mut HashMap<PathBuf, String>) -> String {
     let mut dir = Path::new(path).parent();
-    while let Some(d) = dir {
+    let mut visited = Vec::new();
+    let resolved = loop {
+        let Some(d) = dir else {
+            break "2021".to_owned();
+        };
+        if let Some(cached) = cache.get(d) {
+            break cached.clone();
+        }
+        visited.push(d.to_path_buf());
         if let Ok(text) = std::fs::read_to_string(work.join(d).join("Cargo.toml")) {
             let named = text.lines().find_map(|line| {
                 let value = line.trim().strip_prefix("edition")?.trim_start();
@@ -401,12 +434,15 @@ fn edition_of(work: &Path, path: &str) -> String {
                     .then(|| year.to_owned())
             });
             if let Some(year) = named {
-                return year;
+                break year;
             }
         }
         dir = d.parent();
+    };
+    for d in visited {
+        cache.insert(d, resolved.clone());
     }
-    "2021".into()
+    resolved
 }
 
 // --- isolation -----------------------------------------------------------------------------
@@ -465,7 +501,8 @@ fn isolation(repo: &Repo) -> Result<(), Stop> {
         );
     }
     let marker = home.join(".agent-isolation");
-    if let Ok(text) = std::fs::read_to_string(&marker) {
+    let existing_marker = std::fs::read_to_string(&marker).ok();
+    if let Some(text) = &existing_marker {
         let first = text.lines().next().unwrap_or("");
         let claimed = PathBuf::from(first.strip_prefix("worktree=").unwrap_or(first));
         if !claimed.as_os_str().is_empty()
@@ -521,11 +558,14 @@ fn isolation(repo: &Repo) -> Result<(), Stop> {
         }
     }
     if home.is_dir() {
-        let temp = home.join(format!(".agent-isolation.tmp.{}", std::process::id()));
-        let written = std::fs::write(&temp, format!("worktree={}\n", top.display()))
-            .and_then(|()| std::fs::rename(&temp, &marker));
-        if written.is_err() {
-            let _ = std::fs::remove_file(&temp);
+        let expected = format!("worktree={}\n", top.display());
+        if existing_marker.as_deref() != Some(expected.as_str()) {
+            let temp = home.join(format!(".agent-isolation.tmp.{}", std::process::id()));
+            let written =
+                std::fs::write(&temp, expected).and_then(|()| std::fs::rename(&temp, &marker));
+            if written.is_err() {
+                let _ = std::fs::remove_file(&temp);
+            }
         }
     }
     Ok(())
@@ -652,12 +692,13 @@ fn commit_msg(repo: &Repo, message: &str) -> Result<(), Stop> {
     let me = crate::agent::name(None, repo)
         .ok()
         .and_then(|n| crate::agent::token(&n).ok());
+    let claims = remote_claims(repo);
     for id in &tasks {
         let recorded = work
             .join(".agents/tasks")
             .join(format!("{id}.json"))
             .is_file();
-        let claim = claim_here(repo, id);
+        let claim = claims.get(id.as_str());
         if !recorded && claim.is_none() {
             return Err(Stop::Refused(format!(
                 "❌ {id} is neither an open task in this checkout nor claimed on this repository: every change traces to a task its agent claimed. Claim it here first (susi-tools tasks claim {id} --scope <path>), or merge origin/main if its record is new."
@@ -677,16 +718,49 @@ fn commit_msg(repo: &Repo, message: &str) -> Result<(), Stop> {
         }
     }
     if let Some(me) = &me {
-        others_claims(repo, work, me, &tasks, &staged)?;
+        others_claims(&claims, work, me, &tasks, &staged)?;
     }
     hooks::reuse(work, &tasks)
+}
+
+/// Every remote claim this checkout last saw, read once for both the commit's own tasks and the
+/// overlap check against other agents' live claims.
+fn remote_claims(repo: &Repo) -> HashMap<String, crate::claims::Claim> {
+    let Ok(refs) = repo.refs("refs/susi-tools/remote/claims/") else {
+        return HashMap::new();
+    };
+    if refs.is_empty() {
+        return HashMap::new();
+    }
+    let oids: Vec<String> = refs.iter().map(|(_, oid)| oid.clone()).collect();
+    let Ok(blobs) = repo.blobs(&oids) else {
+        return HashMap::new();
+    };
+    let mut map = HashMap::with_capacity(refs.len());
+    for ((name, _), blob) in refs.into_iter().zip(blobs) {
+        let Some(task) = name.strip_prefix("refs/susi-tools/remote/claims/") else {
+            continue;
+        };
+        if let Some(claim) = blob.as_deref().and_then(crate::claims::Claim::parse) {
+            map.insert(task.to_owned(), claim);
+        }
+    }
+    map
+}
+
+fn within_scope(path: &str, scope: &str) -> bool {
+    let s = scope.trim_end_matches('/');
+    path == s
+        || path
+            .strip_prefix(s)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// No staged file lies inside a live claim another agent holds on another open task: a task
 /// recorded here but not claimed (its claim refused for that overlap) otherwise had nothing to
 /// keep its commit off their paths (cloud-claude's 186ccc85, inside cloud-antigravity's claim).
 fn others_claims(
-    repo: &Repo,
+    claims: &HashMap<String, crate::claims::Claim>,
     work: &std::path::Path,
     me: &str,
     tasks: &[String],
@@ -696,41 +770,27 @@ fn others_claims(
         .iter()
         .filter(|p| !p.starts_with(".agents/tasks/"))
         .collect();
-    if code.is_empty() {
+    if code.is_empty() || claims.is_empty() {
         return Ok(());
     }
-    let Ok(refs) = repo.refs("refs/susi-tools/remote/claims/") else {
-        return Ok(());
-    };
-    let oids: Vec<String> = refs.iter().map(|(_, oid)| oid.clone()).collect();
-    let Ok(blobs) = repo.blobs(&oids) else {
-        return Ok(());
-    };
     let now = crate::time::now_unix();
-    for ((name, _), blob) in refs.iter().zip(blobs) {
-        let Some(task) = name.strip_prefix("refs/susi-tools/remote/claims/") else {
-            continue;
-        };
-        let Some(claim) = blob.as_deref().and_then(crate::claims::Claim::parse) else {
-            continue;
-        };
-        let open = work
-            .join(".agents/tasks")
-            .join(format!("{task}.json"))
-            .is_file();
+    for (task, claim) in claims {
         let theirs = crate::agent::token(&claim.agent).ok();
         if !claim.live(now)
-            || !open
             || tasks.iter().any(|t| t == task)
             || theirs.as_deref().is_none_or(|t| t == me)
         {
             continue;
         }
+        let open = work
+            .join(".agents/tasks")
+            .join(format!("{task}.json"))
+            .is_file();
+        if !open {
+            continue;
+        }
         for path in &code {
-            if let Some(s) = claim.scopes.iter().find(|s| {
-                let s = s.trim_end_matches('/');
-                path.as_str() == s || path.starts_with(&format!("{s}/"))
-            }) {
+            if let Some(s) = claim.scopes.iter().find(|s| within_scope(path, s)) {
                 return Err(Stop::Refused(format!(
                     "❌ {path} is inside {s}, which {} claims for {task}: ask them on the Board, or wait until they finish.",
                     claim.agent
@@ -757,19 +817,6 @@ fn task_id_shaped(id: &str) -> bool {
         && number.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// The claim on `task` as this checkout last saw the remote's claims (no fetch: every
-/// `susi-tools` command, and this hook's freshness check, refreshes them).
-fn claim_here(repo: &Repo, task: &str) -> Option<crate::claims::Claim> {
-    let oid = repo.try_read(&[
-        "rev-parse",
-        "-q",
-        "--verify",
-        &format!("refs/susi-tools/remote/claims/{task}"),
-    ])?;
-    let blob = repo.blobs(&[oid.trim().to_owned()]).ok()?.pop()??;
-    crate::claims::Claim::parse(&blob)
-}
-
 /// Every staged file except task records lies inside one of the claim's scopes.
 fn scope(task: &str, scopes: &[String], staged: &[String]) -> Result<(), Stop> {
     let code: Vec<&String> = staged
@@ -786,12 +833,7 @@ fn scope(task: &str, scopes: &[String], staged: &[String]) -> Result<(), Stop> {
     }
     let outside: Vec<&str> = code
         .iter()
-        .filter(|p| {
-            !scopes.iter().any(|s| {
-                let s = s.trim_end_matches('/');
-                p.as_str() == s || p.starts_with(&format!("{s}/"))
-            })
-        })
+        .filter(|p| !scopes.iter().any(|s| within_scope(p, s)))
         .map(|p| p.as_str())
         .collect();
     if !outside.is_empty() {
@@ -807,6 +849,7 @@ fn scope(task: &str, scopes: &[String], staged: &[String]) -> Result<(), Stop> {
 // --- pre-push -------------------------------------------------------------------------------
 
 fn pre_push(repo: &Repo, records: &str) -> Result<(), Stop> {
+    let mut parsed = Vec::new();
     for line in records.lines().filter(|l| !l.trim().is_empty()) {
         let fields: Vec<&str> = line.split_whitespace().collect();
         let [_local_ref, local, remote_ref, remote] = fields[..] else {
@@ -814,7 +857,33 @@ fn pre_push(repo: &Repo, records: &str) -> Result<(), Stop> {
                 "❌ malformed pre-push record: {line}"
             )));
         };
-        push_rule(repo, local, remote_ref, remote)
+        parsed.push((local, remote_ref, remote));
+    }
+    // Resolve every pushed object's type in one `git cat-file --batch-check=%(objecttype)`
+    // process instead of spawning a `cat-file -t` subprocess per ref (which turns a multi-ref
+    // `backup-push` of `refs/board/*` into thousands of forks).
+    let mut seen_specs: HashSet<String> = HashSet::new();
+    let mut specs: Vec<String> = Vec::new();
+    for &(local, remote_ref, remote) in &parsed {
+        if let Some(spec) = needed_type_spec(local, remote_ref, remote) {
+            if seen_specs.insert(spec.clone()) {
+                specs.push(spec);
+            }
+        }
+    }
+    let mut types: HashMap<String, String> = HashMap::with_capacity(specs.len());
+    if !specs.is_empty() {
+        let resolved = repo
+            .object_types(&specs)
+            .map_err(|why| Stop::Refused(format!("❌ pre-push: {why}")))?;
+        for (spec, kind) in specs.into_iter().zip(resolved) {
+            if let Some(kind) = kind {
+                types.insert(spec, kind);
+            }
+        }
+    }
+    for (local, remote_ref, remote) in parsed {
+        push_rule(repo, &types, local, remote_ref, remote)
             .map_err(|why| Stop::Refused(format!("❌ pre-push: {why}")))?;
     }
     if is_public(repo) {
@@ -891,20 +960,52 @@ fn public_firewall(repo: &Repo, records: &str) -> Result<(), String> {
     }
 }
 
-fn object_type(repo: &Repo, oid: &str) -> String {
-    repo.try_read(&["cat-file", "-t", oid])
-        .map(|t| t.trim().to_owned())
-        .unwrap_or_default()
-}
-
 fn contains(repo: &Repo, ancestor: &str, tip: &str) -> bool {
     repo.read(&["merge-base", "--is-ancestor", ancestor, tip])
         .is_ok()
 }
 
-/// The rule for one pushed ref.
-fn push_rule(repo: &Repo, local: &str, remote_ref: &str, remote: &str) -> Result<(), String> {
+/// The object spec whose type `push_rule` will inspect for this record, if any.
+fn needed_type_spec(local: &str, remote_ref: &str, remote: &str) -> Option<String> {
     let deleting = is_zero(local);
+    if deleting {
+        return None;
+    }
+    if let Some(name) = remote_ref.strip_prefix("refs/agents/") {
+        return (!name.is_empty() && !name.contains('/')).then(|| local.to_owned());
+    }
+    if let Some(tag) = remote_ref.strip_prefix("refs/tags/") {
+        if !is_zero(remote) {
+            return None;
+        }
+        let mut chars = tag.chars();
+        let release_tag =
+            chars.next() == Some('v') && chars.next().is_some_and(|c| c.is_ascii_digit());
+        return release_tag.then(|| format!("{local}^{{commit}}"));
+    }
+    if QUEUE_NAMESPACES.iter().any(|ns| remote_ref.starts_with(ns)) {
+        return Some(local.to_owned());
+    }
+    if let Some(number) = remote_ref.strip_prefix("refs/board/items/") {
+        let valid = !number.is_empty()
+            && !number.starts_with('0')
+            && number.bytes().all(|b| b.is_ascii_digit())
+            && is_zero(remote);
+        return valid.then(|| local.to_owned());
+    }
+    None
+}
+
+/// The rule for one pushed ref.
+fn push_rule(
+    repo: &Repo,
+    types: &HashMap<String, String>,
+    local: &str,
+    remote_ref: &str,
+    remote: &str,
+) -> Result<(), String> {
+    let deleting = is_zero(local);
+    let kind_of = |spec: &str| types.get(spec).map(String::as_str).unwrap_or("");
     let fast_forward = || {
         if is_zero(remote) || contains(repo, remote, local) {
             Ok(())
@@ -929,7 +1030,7 @@ fn push_rule(repo: &Repo, local: &str, remote_ref: &str, remote: &str) -> Result
         if deleting {
             return Ok(());
         }
-        if object_type(repo, local) != "commit" {
+        if kind_of(local) != "commit" {
             return Err(format!("{remote_ref} must name a commit"));
         }
         return fast_forward();
@@ -944,13 +1045,13 @@ fn push_rule(repo: &Repo, local: &str, remote_ref: &str, remote: &str) -> Result
         if !(chars.next() == Some('v') && chars.next().is_some_and(|c| c.is_ascii_digit())) {
             return Err(format!("{remote_ref} is not a release tag vX.Y.Z"));
         }
-        if object_type(repo, &format!("{local}^{{commit}}")) != "commit" {
+        if kind_of(&format!("{local}^{{commit}}")) != "commit" {
             return Err(format!("{remote_ref} must name a commit"));
         }
         return Ok(());
     }
     if QUEUE_NAMESPACES.iter().any(|ns| remote_ref.starts_with(ns)) {
-        if !deleting && object_type(repo, local) != "blob" {
+        if !deleting && kind_of(local) != "blob" {
             return Err(format!("task record {remote_ref} must name a blob"));
         }
         return Ok(());
@@ -969,7 +1070,7 @@ fn push_rule(repo: &Repo, local: &str, remote_ref: &str, remote: &str) -> Result
         if deleting || !is_zero(remote) {
             return Err(format!("the Board is append-only: {remote_ref}"));
         }
-        if object_type(repo, local) != "blob" {
+        if kind_of(local) != "blob" {
             return Err(format!("Board item {remote_ref} must name a blob"));
         }
         return Ok(());
@@ -1093,11 +1194,16 @@ mod tests {
         let acme = ["ACME-LIC-v1".to_owned()];
         let licence = format!("ACME-LIC-v1.{}", "A".repeat(40));
         assert!(secret_shaped(&licence, &acme));
+        let colon = format!("ACME-LIC-v1:{}", "A".repeat(40));
+        assert!(secret_shaped(&colon, &acme));
         assert!(
             !secret_shaped(&licence, none),
             "only the repository's own prefixes"
         );
         assert!(!secret_shaped("ACME-LIC-v1.aa.bb", &acme));
+        // Overlapping prefix occurrences still match without allocating.
+        let overlap = ["AA".to_owned()];
+        assert!(secret_shaped(&format!("AAA.{}", "B".repeat(40)), &overlap));
     }
 
     #[test]
@@ -1112,7 +1218,7 @@ mod tests {
     fn added_lines_leave_out_vendored_code_and_fixtures() {
         let diff = "+++ b/src/a.rs\n+one\n+++ b/vendor/x/b.rs\n+two\n+++ b/c/tests/fixtures/k.pem\n+three\n";
         let lines = added_lines(diff);
-        assert_eq!(lines, [("src/a.rs".to_owned(), "one".to_owned())]);
+        assert_eq!(lines, [("src/a.rs", "one")]);
     }
 
     #[test]
@@ -1131,5 +1237,34 @@ mod tests {
         assert!(scope("T-A-1", &scopes, &staged(&["srcx/y.rs"])).is_err());
         assert!(scope("T-A-1", &[], &staged(&[".agents/tasks/T-A-1.json"])).is_ok());
         assert!(scope("T-A-1", &[], &staged(&["src/x.rs"])).is_err());
+    }
+
+    #[test]
+    fn edition_cache_reuses_manifest_lookup_across_staged_files() {
+        let dir =
+            std::env::temp_dir().join(format!("susi-tools-edition-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("crates/a/src/sub")).unwrap();
+        std::fs::write(
+            dir.join("crates/a/Cargo.toml"),
+            "[package]\nname = \"a\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        let mut cache = HashMap::new();
+        assert_eq!(
+            edition_of_cached(&dir, "crates/a/src/sub/one.rs", &mut cache),
+            "2024"
+        );
+        // Remove Cargo.toml so a cache miss would fall back to "2021": cached directories still hit.
+        std::fs::remove_file(dir.join("crates/a/Cargo.toml")).unwrap();
+        assert_eq!(
+            edition_of_cached(&dir, "crates/a/src/sub/two.rs", &mut cache),
+            "2024"
+        );
+        assert_eq!(
+            edition_of_cached(&dir, "crates/a/src/lib.rs", &mut cache),
+            "2024"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

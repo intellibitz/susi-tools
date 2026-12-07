@@ -35,6 +35,7 @@
 //! untouched package cannot have changed. All of them when no base is known or a root file that
 //! steers rustfmt changed (`rustfmt.toml`, `rust-toolchain`); none when no Rust or manifest did.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
@@ -94,6 +95,7 @@ impl Outcome {
     /// its own release ran (T-CLAUDE-384). The same day an agent's own gates read 9.8 and 10.5 s
     /// while the lander compiled a landing beside them, and 2.6 s at the next run, so the command
     /// `gates` measures again as the lander does (T-CLAUDE-432).
+    #[cfg(test)]
     pub fn measure_again(&self) -> bool {
         self.gates_ok() && !self.within_line()
     }
@@ -215,22 +217,33 @@ fn step(name: &'static str, args: &[&str], target: Option<&Path>, cross: bool) -
     }
 }
 
-/// Runs the gates, and once more when every gate passed and only the wall clock was over the
-/// line ([`Outcome::measure_again`]), so what is judged is the gates warm. Returns the run to
-/// judge and, when it measured twice, how long the first run took. One rule for the command
-/// `gates` and for `land`.
+/// Runs the gates, and re-measures phase 1 once more when every phase-1 gate passed and only the
+/// phase-1 wall clock was over the line, before running phase 2 once. Returns the run to judge
+/// and, when phase 1 was measured twice and every gate passed, how long the first phase-1 run
+/// took. One rule for the command `gates` and for `land`.
 pub fn run_warm(work: &Path, targets: &[String]) -> Result<(Outcome, Option<f64>), String> {
-    let first = run(work, targets)?;
-    if !first.measure_again() {
-        return Ok((first, None));
-    }
-    let before = first.seconds;
-    Ok((run(work, targets)?, Some(before)))
+    let plan = build_plan(work, targets)?;
+    let (outcome, first) = execute_plan(
+        plan,
+        true,
+        line_seconds(),
+        |lanes| {
+            let started = Instant::now();
+            let gates = run_lanes(work, lanes);
+            (gates, started.elapsed().as_secs_f64())
+        },
+        |lanes| {
+            let started = Instant::now();
+            let gates = run_lanes(work, lanes);
+            (gates, started.elapsed().as_secs_f64())
+        },
+        || copies::report(work),
+    );
+    record_tree_receipt(work, outcome.passed());
+    Ok((outcome, first))
 }
 
-/// Runs every gate of the Cargo checkout at `work`. Phase 1 times the suites and native lints
-/// against the host's warm line. Phase 2 times cross Clippy, walks and nested workspaces separately.
-pub fn run(work: &Path, targets: &[String]) -> Result<Outcome, String> {
+fn build_plan(work: &Path, targets: &[String]) -> Result<Plan, String> {
     if !work.join("Cargo.toml").is_file() {
         return Err(format!("not a Cargo checkout: {}", work.display()));
     }
@@ -238,33 +251,40 @@ pub fn run(work: &Path, targets: &[String]) -> Result<Outcome, String> {
         .map(PathBuf::from)
         .unwrap_or_else(|| work.join("target"));
     let featured = featured_packages(work);
-    let Plan {
-        mut line_lanes,
-        mut cross_steps,
-    } = plan(
+    let nextest_config = std::fs::read_to_string(work.join(".config/nextest.toml")).ok();
+    let has_profile = |name: &str| {
+        nextest_config
+            .as_deref()
+            .is_some_and(|text| has_nextest_profile(text, name))
+    };
+    let mut plan = plan(
         &base,
         featured.as_deref(),
         targets,
         Profiles {
-            whole: nextest_profile(work, GATES_PROFILE).then_some(GATES_PROFILE),
-            no_default: nextest_profile(work, GATES_NO_DEFAULT_PROFILE)
-                .then_some(GATES_NO_DEFAULT_PROFILE),
+            whole: has_profile(GATES_PROFILE).then_some(GATES_PROFILE),
+            no_default: has_profile(GATES_NO_DEFAULT_PROFILE).then_some(GATES_NO_DEFAULT_PROFILE),
         },
     );
-    if let Some(format) = line_lanes[2].iter_mut().find(|s| s.name == "format") {
-        format.args = format_args(touched_packages(work).as_deref());
+    let touched = touched_files(work);
+    if let Some(format) = plan.line_lanes[2].iter_mut().find(|s| s.name == "format") {
+        let packages = touched
+            .as_deref()
+            .and_then(|files| packages_of(work, files));
+        format.args = format_args(packages.as_deref());
     }
-    if nextest_profile(work, GATES_WALKS_PROFILE) {
-        cross_steps.push(walks_step());
+    if has_profile(GATES_WALKS_PROFILE) {
+        plan.cross_steps.push(walks_step());
     }
     // A workspace of its own inside the checkout is gated by itself when a change touches it, or
     // touches a package it depends on by path (Susi Wall links every brick, T-CLAUDE-454).
-    for apart in touched_files(work)
+    for apart in touched
+        .as_deref()
         .map(|files| {
-            let mut all = workspaces_apart(work, &files);
+            let mut all = workspaces_apart(work, files);
             all.extend(workspaces_depending(
                 work,
-                &files,
+                files,
                 &tracked_workspaces_apart(work),
             ));
             all.sort();
@@ -273,53 +293,49 @@ pub fn run(work: &Path, targets: &[String]) -> Result<Outcome, String> {
         })
         .unwrap_or_default()
     {
-        cross_steps.extend(apart_steps(&base, &apart, targets));
+        plan.cross_steps.extend(apart_steps(&base, &apart, targets));
+    }
+    Ok(plan)
+}
+
+fn execute_plan(
+    plan: Plan,
+    retry_warm: bool,
+    line: f64,
+    mut run_phase1: impl FnMut(&[Vec<Step>; 3]) -> (Vec<Gate>, f64),
+    mut run_phase2: impl FnMut(&[Vec<Step>]) -> (Vec<Gate>, f64),
+    run_copies: impl FnOnce() -> String,
+) -> (Outcome, Option<f64>) {
+    let (mut gates, mut seconds) = run_phase1(&plan.line_lanes);
+    let mut first_over = None;
+    if retry_warm && gates.iter().all(|g| g.ok) && seconds > line {
+        first_over = Some(seconds);
+        let (warm_gates, warm_seconds) = run_phase1(&plan.line_lanes);
+        gates = warm_gates;
+        seconds = warm_seconds;
     }
 
-    // The walks run beside phase 1, never inside the line: they are the whole suite under another
-    // profile, built in another folder, so the two never reach for the same files. A host that
-    // ran them after it sat idle for as long as they take on every landing (the Windows laptop
-    // measured 48 s a cycle against 5-minute landings, 2026-12-03).
-    let walks = cross_steps
-        .iter()
-        .position(|s| s.name == "walks")
-        .map(|i| cross_steps.remove(i));
-    let line_started = Instant::now();
-    let (mut gates, walked, seconds, walks_tail) = std::thread::scope(|scope| {
-        let walker = walks.map(|walks| scope.spawn(move || vec![run_step(work, &walks)]));
-        let phase1 = run_lanes(work, &line_lanes);
-        let seconds = line_started.elapsed().as_secs_f64();
-        let after_phase1 = Instant::now();
-        let walked = walker
-            .map(|h| h.join().unwrap_or_default())
-            .unwrap_or_default();
-        let walks_tail = (!walked.is_empty()).then(|| after_phase1.elapsed().as_secs_f64());
-        (phase1, walked, seconds, walks_tail)
-    });
-    gates.extend(walked);
-
-    let cross_seconds = if cross_steps.is_empty() {
-        walks_tail
+    let cross_seconds = if plan.cross_steps.is_empty() {
+        None
     } else {
-        let cross_started = Instant::now();
-        // Steps sharing a build folder (such as a nested workspace's host Clippy and tests) run
-        // sequentially in one lane so Cargo never blocks on its build lock; distinct targets run
-        // side by side.
-        let cross_lanes = group_steps_by_target(cross_steps);
-        let cross_gates = run_lanes(work, &cross_lanes);
+        // Steps sharing a build folder (including default-target cross Clippy and walks, or a
+        // nested workspace's host Clippy and tests) run sequentially in one lane so Cargo never
+        // blocks on its build lock; distinct targets and `cargo fmt` run side by side.
+        let cross_lanes = group_steps_by_target(plan.cross_steps);
+        let (cross_gates, elapsed) = run_phase2(&cross_lanes);
         gates.extend(cross_gates);
-        Some(walks_tail.unwrap_or(0.0) + cross_started.elapsed().as_secs_f64())
+        Some(elapsed)
     };
 
-    let copies = copies::report(work);
+    let copies = run_copies();
     let outcome = Outcome {
         gates,
         seconds,
         cross_seconds,
         copies,
     };
-    record_tree_receipt(work, outcome.passed());
-    Ok(outcome)
+    let first = if outcome.gates_ok() { first_over } else { None };
+    (outcome, first)
 }
 
 /// Local ref namespace storing trees whose `susi-tools gates` passed inside the host's warm line.
@@ -361,16 +377,26 @@ pub fn has_passed_tree(repo: &crate::git::Repo, tree: &str) -> bool {
             .is_some()
 }
 
-/// Groups steps sharing the same `Some(CARGO_TARGET_DIR)` into one sequential lane so parallel
-/// threads never contend on the same Cargo build directory lock, while steps targeting distinct
-/// folders (or no target folder, like `cargo fmt`) keep their own parallel lane.
+/// Which Cargo build-directory lock `step` acquires: `None` for `cargo fmt` (no target lock),
+/// `Some(None)` for the default `CARGO_TARGET_DIR`, or `Some(Some(path))` for an explicit target.
+fn step_lock_group(step: &Step) -> Option<Option<&Path>> {
+    if step.args.first().map(String::as_str) == Some("fmt") {
+        None
+    } else {
+        Some(step.target.as_deref())
+    }
+}
+
+/// Groups steps sharing the same Cargo build folder (including the default `CARGO_TARGET_DIR`)
+/// into one sequential lane so parallel threads never contend on `.cargo-lock`, while steps
+/// targeting distinct folders or taking no build lock (like `cargo fmt`) keep their own lane.
 fn group_steps_by_target(steps: Vec<Step>) -> Vec<Vec<Step>> {
     let mut lanes: Vec<Vec<Step>> = Vec::with_capacity(steps.len());
     for step in steps {
-        if let Some(target) = step.target.as_ref() {
+        if let Some(group) = step_lock_group(&step) {
             if let Some(lane) = lanes
                 .iter_mut()
-                .find(|lane| lane.first().and_then(|s| s.target.as_ref()) == Some(target))
+                .find(|lane| lane.first().and_then(step_lock_group) == Some(group))
             {
                 lane.push(step);
                 continue;
@@ -560,6 +586,11 @@ fn tracked_workspaces_apart(work: &Path) -> Vec<String> {
     found
 }
 
+fn under_dir(file: &str, dir: &str) -> bool {
+    file.strip_prefix(dir)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
 /// The workspaces apart among `candidates` that depend by path, directly or through the packages
 /// they name, on a package `files` touch: a change to a brick is checked in the workspace that
 /// links it too, though no file of that workspace changed.
@@ -568,10 +599,9 @@ fn workspaces_depending(work: &Path, files: &[String], candidates: &[String]) ->
         .iter()
         .filter(|dir| {
             let deps = path_closure(work, dir);
-            files.iter().any(|file| {
-                !file.starts_with(&format!("{dir}/"))
-                    && deps.iter().any(|dep| file.starts_with(&format!("{dep}/")))
-            })
+            files
+                .iter()
+                .any(|file| !under_dir(file, dir) && deps.iter().any(|dep| under_dir(file, dep)))
         })
         .cloned()
         .collect()
@@ -581,13 +611,15 @@ fn workspaces_depending(work: &Path, files: &[String], candidates: &[String]) ->
 /// those they depend on, each once: inline `path = "..."` entries, dependencies inherited from a
 /// workspace (`{ workspace = true }`) read in that workspace's manifest, and path patches.
 fn path_closure(work: &Path, dir: &str) -> Vec<String> {
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     let mut queue = vec![dir.to_owned()];
+    let mut ws_cache: HashMap<PathBuf, Option<usize>> = HashMap::new();
+    let mut ws_tables: Vec<HashMap<String, String>> = Vec::new();
     while let Some(next) = queue.pop() {
         let Ok(text) = std::fs::read_to_string(work.join(&next).join("Cargo.toml")) else {
             continue;
         };
-        let inherited = workspace_paths(work, &next);
+        let mut inherited: Option<Option<usize>> = None;
         for line in text.lines() {
             let line = line.trim();
             let Some((name, value)) = line.split_once('=') else {
@@ -600,22 +632,24 @@ fn path_closure(work: &Path, dir: &str) -> Vec<String> {
             let found = inline_path(value)
                 .and_then(|path| normal_join(&next, path))
                 .or_else(|| {
-                    value
-                        .contains("workspace = true")
-                        .then(|| inherited.iter().find(|(n, _)| n == name.trim()))
-                        .flatten()
-                        .map(|(_, path)| path.clone())
+                    if !value.contains("workspace = true") {
+                        return None;
+                    }
+                    let table_idx = *inherited.get_or_insert_with(|| {
+                        workspace_paths_cached(work, &next, &mut ws_cache, &mut ws_tables)
+                    });
+                    table_idx.and_then(|idx| ws_tables[idx].get(name.trim()).cloned())
                 });
             if let Some(found) = found {
-                if found != dir && !seen.contains(&found) {
-                    seen.push(found.clone());
+                if found != dir && seen.insert(found.clone()) {
                     queue.push(found);
                 }
             }
         }
     }
-    seen.sort();
-    seen
+    let mut ordered: Vec<String> = seen.into_iter().collect();
+    ordered.sort();
+    ordered
 }
 
 /// The `path` of an inline table (`{ path = "x", ... }`).
@@ -629,18 +663,28 @@ fn inline_path(value: &str) -> Option<&str> {
     rest.split('"').next()
 }
 
-/// The path dependencies the workspace `dir` inherits from declare, by name, as folders from the
-/// checkout's root: the nearest manifest at or above it with a `[workspace]` table.
-fn workspace_paths(work: &Path, dir: &str) -> Vec<(String, String)> {
+/// Cached lookup of the path dependencies declared by the nearest `[workspace]` manifest at or
+/// above `dir`, so root `Cargo.toml` is read and parsed once across an entire `path_closure` walk.
+fn workspace_paths_cached(
+    work: &Path,
+    dir: &str,
+    cache: &mut HashMap<PathBuf, Option<usize>>,
+    tables: &mut Vec<HashMap<String, String>>,
+) -> Option<usize> {
     let mut at = Path::new(dir).to_path_buf();
-    loop {
+    let mut visited = Vec::new();
+    let resolved = loop {
+        if let Some(&cached) = cache.get(&at) {
+            break cached;
+        }
+        visited.push(at.clone());
         let rel = at.to_string_lossy().replace('\\', "/");
         let text = std::fs::read_to_string(work.join(&at).join("Cargo.toml")).unwrap_or_default();
         if text.lines().any(|l| {
             let l = l.trim();
             l == "[workspace]" || l.starts_with("[workspace.")
         }) {
-            return text
+            let table: HashMap<String, String> = text
                 .lines()
                 .filter_map(|line| {
                     let (name, value) = line.trim().split_once('=')?;
@@ -649,11 +693,18 @@ fn workspace_paths(work: &Path, dir: &str) -> Vec<(String, String)> {
                     Some((name.trim().to_owned(), normal_join(&rel, path)?))
                 })
                 .collect();
+            let idx = tables.len();
+            tables.push(table);
+            break Some(idx);
         }
         if !at.pop() {
-            return Vec::new();
+            break None;
         }
+    };
+    for path in visited {
+        cache.insert(path, resolved);
     }
+    resolved
 }
 
 /// `path` taken from the folder `from` (both from the checkout's root), `..` resolved; `None` when
@@ -767,19 +818,18 @@ fn package_name(path: &Path) -> Option<String> {
     None
 }
 
-/// The packages `cargo fmt --check` looks at: those a change touches, or `None` for all.
-fn touched_packages(work: &Path) -> Option<Vec<String>> {
-    packages_of(work, &touched_files(work)?)
-}
 /// The nextest profile the suite without default features runs with, when the repository names it.
 pub const GATES_NO_DEFAULT_PROFILE: &str = "gates-no-default-features";
 
+fn has_nextest_profile(text: &str, name: &str) -> bool {
+    let header = format!("[profile.{name}]");
+    text.lines().any(|l| l.trim() == header)
+}
+
 /// Whether the repository's nextest settings (`.config/nextest.toml`) name the profile `name`.
 pub fn nextest_profile(work: &Path, name: &str) -> bool {
-    std::fs::read_to_string(work.join(".config/nextest.toml")).is_ok_and(|text| {
-        text.lines()
-            .any(|l| l.trim() == format!("[profile.{name}]"))
-    })
+    std::fs::read_to_string(work.join(".config/nextest.toml"))
+        .is_ok_and(|text| has_nextest_profile(&text, name))
 }
 
 /// Whole-suite nextest args (`--workspace`), with an optional profile. Shared with `speed`.
@@ -1563,5 +1613,123 @@ mod tests {
         assert!(nextest_profile(&dir, GATES_PROFILE));
         assert!(!nextest_profile(&dir, GATES_NO_DEFAULT_PROFILE));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn phase2_groups_walks_with_default_target_cross_clippy_without_blocking_other_targets() {
+        let base = Path::new("/target");
+        let featured = vec!["susi".to_owned()];
+        let targets = vec!["x86_64-pc-windows-msvc".to_owned()];
+        let mut built = plan(base, Some(&featured), &targets, Profiles::default());
+        built.cross_steps.push(walks_step());
+
+        let grouped = group_steps_by_target(built.cross_steps);
+        assert_eq!(
+            grouped.len(),
+            2,
+            "default target shares one lane; customer target runs apart"
+        );
+        assert_eq!(
+            lane_names(&grouped[0]),
+            ["clippy, every product target", "walks"]
+        );
+        assert_eq!(
+            lane_names(&grouped[1]),
+            ["clippy, every product target, no default features"]
+        );
+    }
+
+    #[test]
+    fn warm_retry_remeasures_phase1_only_and_runs_phase2_once() {
+        let base = Path::new("/target");
+        let targets = vec!["x86_64-pc-windows-msvc".to_owned()];
+        let make_plan = || {
+            let mut built = plan(base, None, &targets, Profiles::default());
+            built.cross_steps.push(walks_step());
+            built
+        };
+        let gate = |name: &str, ok: bool| Gate {
+            name: name.into(),
+            command: "cargo".into(),
+            seconds: 1.0,
+            ok,
+            tail: String::new(),
+        };
+
+        // Phase 1 passes over the line on attempt 1, then passes warm on attempt 2: Phase 2 runs ONCE.
+        let mut p1_calls = 0usize;
+        let mut p2_calls = 0usize;
+        let (outcome, first) = execute_plan(
+            make_plan(),
+            true,
+            30.0,
+            |_| {
+                p1_calls += 1;
+                if p1_calls == 1 {
+                    (vec![gate("tests", true)], 35.0)
+                } else {
+                    (vec![gate("tests", true)], 4.2)
+                }
+            },
+            |lanes| {
+                p2_calls += 1;
+                assert_eq!(lanes.len(), 1);
+                (vec![gate("walks", true)], 2.5)
+            },
+            || "copies: none\n".into(),
+        );
+        assert_eq!(p1_calls, 2);
+        assert_eq!(p2_calls, 1);
+        assert_eq!(first, Some(35.0));
+        assert!(outcome.gates_ok());
+        assert!((outcome.seconds - 4.2).abs() < 1e-9);
+        assert_eq!(outcome.cross_seconds, Some(2.5));
+
+        // Phase 1 fails a gate over the line: no retry of Phase 1, Phase 2 still runs once.
+        let mut p1_calls = 0usize;
+        let mut p2_calls = 0usize;
+        let (outcome, first) = execute_plan(
+            make_plan(),
+            true,
+            30.0,
+            |_| {
+                p1_calls += 1;
+                (vec![gate("tests", false)], 35.0)
+            },
+            |_| {
+                p2_calls += 1;
+                (vec![gate("walks", true)], 2.0)
+            },
+            || "copies: none\n".into(),
+        );
+        assert_eq!(p1_calls, 1);
+        assert_eq!(p2_calls, 1);
+        assert_eq!(first, None);
+        assert!(!outcome.gates_ok());
+
+        // Phase 1 retries warm and passes, but Phase 2 fails: refused, first is None.
+        let mut p1_calls = 0usize;
+        let mut p2_calls = 0usize;
+        let (outcome, first) = execute_plan(
+            make_plan(),
+            true,
+            30.0,
+            |_| {
+                p1_calls += 1;
+                (
+                    vec![gate("tests", true)],
+                    if p1_calls == 1 { 35.0 } else { 3.0 },
+                )
+            },
+            |_| {
+                p2_calls += 1;
+                (vec![gate("walks", false)], 2.0)
+            },
+            || "copies: none\n".into(),
+        );
+        assert_eq!(p1_calls, 2);
+        assert_eq!(p2_calls, 1);
+        assert_eq!(first, None);
+        assert!(!outcome.gates_ok());
     }
 }

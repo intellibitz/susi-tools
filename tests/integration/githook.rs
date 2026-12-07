@@ -6,8 +6,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-#[path = "../src/git_program.rs"]
-mod git_program;
+use crate::git_program;
 
 const ZERO: &str = "0000000000000000000000000000000000000000";
 
@@ -701,6 +700,47 @@ fn pre_push_lets_through_only_main_agent_refs_release_tags_and_records() {
         &[(&second, "refs/inbox/a/b", ZERO)],
         "unsupported ref namespace",
     );
+
+    // Batched multi-ref pre-push (as `backup-push` sends for `refs/board/*`): annotated release
+    // tag, agent ref, claim blob, and 50 Board blobs pass together; a commit disguised as a Board
+    // item in the middle of a batch is still refused.
+    fx.git(&work, &["tag", "-a", "v2.0.0", "-m", "release", &second]);
+    let annotated = fx.git(&work, &["rev-parse", "refs/tags/v2.0.0"]);
+    let mut batch: Vec<(String, String, String)> = vec![
+        (
+            second.clone(),
+            "refs/agents/alpha".to_owned(),
+            first.clone(),
+        ),
+        (annotated, "refs/tags/v2.0.0".to_owned(), ZERO.to_owned()),
+        (
+            blob.clone(),
+            "refs/claims/T-A-2".to_owned(),
+            ZERO.to_owned(),
+        ),
+    ];
+    for n in 1..=50 {
+        batch.push((
+            blob.clone(),
+            format!("refs/board/items/{n}"),
+            ZERO.to_owned(),
+        ));
+    }
+    let batch_refs: Vec<(&str, &str, &str)> = batch
+        .iter()
+        .map(|(l, r, o)| (l.as_str(), r.as_str(), o.as_str()))
+        .collect();
+    ok(&batch_refs);
+    batch.push((
+        second.clone(),
+        "refs/board/items/51".to_owned(),
+        ZERO.to_owned(),
+    ));
+    let bad_batch: Vec<(&str, &str, &str)> = batch
+        .iter()
+        .map(|(l, r, o)| (l.as_str(), r.as_str(), o.as_str()))
+        .collect();
+    refused(&bad_batch, "must name a blob");
 }
 
 #[test]

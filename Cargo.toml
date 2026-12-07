@@ -11,6 +11,9 @@ publish = false
 # the standard library, and talks to repositories only through the `git` program.
 [dependencies]
 
+[profile.dev]
+debug = 0
+
 [profile.release]
 opt-level = 3
 lto = "thin"

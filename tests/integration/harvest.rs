@@ -7,8 +7,7 @@
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
-#[path = "../src/git_program.rs"]
-mod git_program;
+use crate::git_program;
 
 const APACHE: &str = "                                 Apache License\n                           Version 2.0, January 2004\n";
 const COPYRIGHT: &str = "Copyright 2024 Upstream Authors";

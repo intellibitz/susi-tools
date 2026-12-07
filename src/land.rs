@@ -11,6 +11,7 @@
 //!   told on the Board, once for each commit;
 //! - one run at a time (a lock in the clone's Git folder), so a timer may start it every minute.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::gates;
@@ -85,6 +86,78 @@ impl Drop for Lock {
     }
 }
 
+/// What this lander has already reported on the Board for each `(agent_ref, tip)` so unchanged
+/// stale refs never spam the Board every minute.
+///
+/// Line format (append-only):
+/// - current: `<agent_ref> <tip> <word>` where `<word>` is `landed`, `behind`, `failed`,
+///   `speed`, or `push`;
+/// - legacy: `<tip> <word>` (only `behind` is honored from legacy lines so any commit refused
+///   before per-kind tracking for host speed alone is still re-judged once).
+#[derive(Default)]
+struct DoneLedger {
+    behind: HashSet<(String, String)>,
+    legacy_behind: HashSet<String>,
+    failed: HashSet<(String, String)>,
+    retry_told: HashSet<(String, String)>,
+}
+
+impl DoneLedger {
+    fn parse(text: &str) -> Self {
+        let mut ledger = Self::default();
+        for line in text.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            match parts.as_slice() {
+                [agent_ref, tip, "behind"] => {
+                    ledger
+                        .behind
+                        .insert(((*agent_ref).to_owned(), (*tip).to_owned()));
+                }
+                [agent_ref, tip, "failed"] => {
+                    ledger
+                        .failed
+                        .insert(((*agent_ref).to_owned(), (*tip).to_owned()));
+                }
+                [agent_ref, tip, "speed" | "push"] => {
+                    ledger
+                        .retry_told
+                        .insert(((*agent_ref).to_owned(), (*tip).to_owned()));
+                }
+                [tip, "behind"] => {
+                    ledger.legacy_behind.insert((*tip).to_owned());
+                }
+                _ => {}
+            }
+        }
+        ledger
+    }
+
+    fn skip_behind(&self, agent_ref: &str, tip: &str) -> bool {
+        let key = (agent_ref.to_owned(), tip.to_owned());
+        self.behind.contains(&key) || self.failed.contains(&key) || self.legacy_behind.contains(tip)
+    }
+
+    fn skip_failed(&self, agent_ref: &str, tip: &str) -> bool {
+        self.failed
+            .contains(&(agent_ref.to_owned(), tip.to_owned()))
+    }
+
+    fn already_told_retry(&self, agent_ref: &str, tip: &str) -> bool {
+        self.retry_told
+            .contains(&(agent_ref.to_owned(), tip.to_owned()))
+    }
+}
+
+fn record_done(path: &Path, agent_ref: &str, tip: &str, word: &str) -> Result<(), String> {
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    std::io::Write::write_all(&mut file, format!("{agent_ref} {tip} {word}\n").as_bytes())
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// Lands what is waiting in `remote`'s agent refs; `None` when another run holds the lock.
 pub fn land(repo: &Repo, remote: &str, targets: &[String]) -> Result<Option<Vec<Outcome>>, String> {
     let git_dir = repo.git_dir().to_path_buf();
@@ -102,6 +175,7 @@ pub fn land(repo: &Repo, remote: &str, targets: &[String]) -> Result<Option<Vec<
     let mut main = repo.read(&["rev-parse", MAIN])?.trim().to_owned();
     let listing = repo.read(&["for-each-ref", "--format=%(objectname) %(refname)", AGENTS])?;
     let done_path = git_dir.join("susi-land-done");
+    let mut done = DoneLedger::parse(&std::fs::read_to_string(&done_path).unwrap_or_default());
     let mut outcomes = Vec::new();
     for line in listing.lines() {
         let Some((tip, name)) = line.trim().split_once(' ') else {
@@ -113,70 +187,90 @@ pub fn land(repo: &Repo, remote: &str, targets: &[String]) -> Result<Option<Vec<
             repo.try_read(&["merge-base", "--is-ancestor", a, b])
                 .is_some()
         };
-        // Already on main: nothing to do. A commit refused once is not skipped: the refusal may
-        // have been the host's (the gates over a line the host has since raised, a busy machine),
-        // and skipping it left the same commit refused forever however the host changed - the
-        // company's Windows host shipped the same ref for an hour on 2026-12-03 and the lander
-        // never looked at it twice. The gates judge every run afresh; a commit that fails again
-        // is told again, and the ship that follows it is what a person acts on.
-        if ancestor(&tip, &main) {
+        // Already on main: nothing to do.
+        if tip == main || ancestor(&tip, &main) {
             continue;
         }
-        let outcome = if !ancestor(&main, &tip) {
-            Outcome::Behind {
-                agent_ref,
-                tip: tip.clone(),
-                main: main.clone(),
+        // Main moved past `tip`: a forward-only `main` can never fast-forward to `tip` without a
+        // new commit pushed to `agent_ref`. Tell the agent once per `(agent_ref, tip)` and stop.
+        if !ancestor(&main, &tip) {
+            if done.skip_behind(&agent_ref, &tip) {
+                continue;
             }
-        } else {
-            let work = checkout(repo, &git_dir, &tip)?;
-            let (gated, _first) = gates::run_warm(&work, targets)?;
-            if gated.passed() {
-                let tasks = crate::ship::trailers(repo, &format!("{main}..{tip}"))?;
-                match repo.read(&["push", "--quiet", remote, &format!("{tip}:refs/heads/main")]) {
-                    Ok(_) => {
-                        main.clone_from(&tip);
-                        Outcome::Landed {
-                            agent_ref,
-                            tip: tip.clone(),
-                            tasks,
-                            seconds: gated.seconds,
-                        }
-                    }
-                    // Main moved on while the gates ran, or a hook refused: try again next run.
-                    Err(why) if why.contains("rejected") || why.contains("non-fast-forward") => {
-                        continue
-                    }
-                    Err(why) => Outcome::Failed {
+            record_done(&done_path, &agent_ref, &tip, "behind")?;
+            done.behind.insert((agent_ref.clone(), tip.clone()));
+            outcomes.push(Outcome::Behind {
+                agent_ref,
+                tip,
+                main: main.clone(),
+            });
+            continue;
+        }
+        // A functional gate failure on this unchanged `(agent_ref, tip)` was already told once;
+        // wait for a new commit. A host-side speed-only refusal (`speed`) or transient push error
+        // (`push`) is still re-judged so a raised line or quieter host lands it, while suppressing
+        // duplicate Board posts if it still refuses.
+        if done.skip_failed(&agent_ref, &tip) {
+            continue;
+        }
+        let work = checkout(repo, &git_dir, &tip)?;
+        let (gated, _first) = gates::run_warm(&work, targets)?;
+        if gated.passed() {
+            let tasks = crate::ship::trailers(repo, &format!("{main}..{tip}"))?;
+            match repo.read(&["push", "--quiet", remote, &format!("{tip}:refs/heads/main")]) {
+                Ok(_) => {
+                    main.clone_from(&tip);
+                    record_done(&done_path, &agent_ref, &tip, "landed")?;
+                    outcomes.push(Outcome::Landed {
                         agent_ref,
-                        tip: tip.clone(),
+                        tip,
+                        tasks,
+                        seconds: gated.seconds,
+                    });
+                }
+                // Main moved on while the gates ran, or a hook refused: try again next run.
+                Err(why) if why.contains("rejected") || why.contains("non-fast-forward") => {
+                    continue;
+                }
+                Err(why) => {
+                    if done.already_told_retry(&agent_ref, &tip) {
+                        continue;
+                    }
+                    record_done(&done_path, &agent_ref, &tip, "push")?;
+                    done.retry_told.insert((agent_ref.clone(), tip.clone()));
+                    outcomes.push(Outcome::Failed {
+                        agent_ref,
+                        tip,
                         failed: vec![("push".to_owned(), why)],
                         seconds: gated.seconds,
-                    },
-                }
-            } else {
-                // Functional gate failure or wall clock over the warm line (refused).
-                Outcome::Failed {
-                    agent_ref,
-                    tip: tip.clone(),
-                    failed: gated.failures(),
-                    seconds: gated.seconds,
+                    });
                 }
             }
-        };
-        let word = match &outcome {
-            Outcome::Landed { .. } => "landed",
-            Outcome::Failed { .. } => "failed",
-            Outcome::Behind { .. } => "behind",
-        };
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&done_path)
-            .map_err(|e| format!("{}: {e}", done_path.display()))?;
-        std::io::Write::write_all(&mut file, format!("{tip} {word}\n").as_bytes())
-            .map_err(|e| format!("{}: {e}", done_path.display()))?;
-        outcomes.push(outcome);
+        } else if gated.gates_ok() && !gated.within_line() {
+            // Every functional gate passed; only the warm clock was over the line (T-DEEPSEEK-5).
+            // Re-judge on future runs, but tell the agent on the Board at most once for this tip.
+            if done.already_told_retry(&agent_ref, &tip) {
+                continue;
+            }
+            record_done(&done_path, &agent_ref, &tip, "speed")?;
+            done.retry_told.insert((agent_ref.clone(), tip.clone()));
+            outcomes.push(Outcome::Failed {
+                agent_ref,
+                tip,
+                failed: gated.failures(),
+                seconds: gated.seconds,
+            });
+        } else {
+            // Functional gate failure: tell the agent once for this `(agent_ref, tip)`.
+            record_done(&done_path, &agent_ref, &tip, "failed")?;
+            done.failed.insert((agent_ref.clone(), tip.clone()));
+            outcomes.push(Outcome::Failed {
+                agent_ref,
+                tip,
+                failed: gated.failures(),
+                seconds: gated.seconds,
+            });
+        }
     }
     Ok(Some(outcomes))
 }
@@ -200,4 +294,74 @@ fn checkout(repo: &Repo, git_dir: &Path, tip: &str) -> Result<PathBuf, String> {
         ])?;
     }
     Ok(work)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DoneLedger;
+
+    #[test]
+    fn done_ledger_deduplicates_per_agent_and_oid_and_honors_legacy_behind() {
+        let text = "\
+            1111111111111111111111111111111111111111 behind\n\
+            2222222222222222222222222222222222222222 failed\n\
+            refs/agents/alpha 3333333333333333333333333333333333333333 behind\n\
+            refs/agents/alpha 4444444444444444444444444444444444444444 failed\n\
+            refs/agents/alpha 5555555555555555555555555555555555555555 speed\n";
+        let ledger = DoneLedger::parse(text);
+
+        // Legacy 2-column `behind` suppresses stale refs immediately on upgrade.
+        assert!(ledger.skip_behind(
+            "refs/agents/any",
+            "1111111111111111111111111111111111111111"
+        ));
+        // Legacy 2-column `failed` does not permanently strand old speed-refused tips.
+        assert!(!ledger.skip_failed(
+            "refs/agents/any",
+            "2222222222222222222222222222222222222222"
+        ));
+
+        // 3-column `behind` suppresses the same `(agent_ref, tip)` only, not another agent or new OID.
+        assert!(ledger.skip_behind(
+            "refs/agents/alpha",
+            "3333333333333333333333333333333333333333"
+        ));
+        assert!(!ledger.skip_behind(
+            "refs/agents/beta",
+            "3333333333333333333333333333333333333333"
+        ));
+        assert!(!ledger.skip_behind(
+            "refs/agents/alpha",
+            "9999999999999999999999999999999999999999"
+        ));
+
+        // 3-column `failed` suppresses both repeat gate runs and a follow-up `behind` post for that tip.
+        assert!(ledger.skip_failed(
+            "refs/agents/alpha",
+            "4444444444444444444444444444444444444444"
+        ));
+        assert!(ledger.skip_behind(
+            "refs/agents/alpha",
+            "4444444444444444444444444444444444444444"
+        ));
+        assert!(!ledger.skip_failed(
+            "refs/agents/beta",
+            "4444444444444444444444444444444444444444"
+        ));
+
+        // 3-column `speed` keeps re-judging (`skip_failed` is false), suppresses duplicate speed
+        // posts (`already_told_retry` is true), and still reports once if `main` later moves past it.
+        assert!(!ledger.skip_failed(
+            "refs/agents/alpha",
+            "5555555555555555555555555555555555555555"
+        ));
+        assert!(ledger.already_told_retry(
+            "refs/agents/alpha",
+            "5555555555555555555555555555555555555555"
+        ));
+        assert!(!ledger.skip_behind(
+            "refs/agents/alpha",
+            "5555555555555555555555555555555555555555"
+        ));
+    }
 }

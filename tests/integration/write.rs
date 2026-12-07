@@ -5,8 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-#[path = "../src/git_program.rs"]
-mod git_program;
+use crate::git_program;
 
 struct Fx {
     root: PathBuf,
@@ -1429,6 +1428,17 @@ fn a_ship_never_shortens_a_longer_lease() {
 // Landing (T-CLAUDE-9; the CEO, 2026-11-24: "Company host lands it"): a cloud agent's clone ships
 // to refs/agents/<agent>, and a company host gates it and fast-forwards main.
 
+/// The number of items on `origin`'s Board.
+fn board_count(fx: &Fx) -> usize {
+    fx.git(
+        &fx.origin(),
+        &["for-each-ref", "--format=%(refname)", "refs/board/items/"],
+    )
+    .lines()
+    .filter(|l| !l.trim().is_empty())
+    .count()
+}
+
 /// The newest Board item's text.
 fn last_item(fx: &Fx) -> String {
     let refs = fx.git(
@@ -1481,18 +1491,21 @@ fn commit_crate(fx: &Fx, agent: &str, passing: bool, task: &str) {
     );
 }
 
-/// `susi-tools land` in `agent`'s clone, building in a target folder of the fixture's own.
-fn land(fx: &Fx, agent: &str) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_susi-tools"))
-        .current_dir(fx.clone_of(agent))
+/// `susi-tools land` in `agent`'s clone, building in a target folder of the fixture's own,
+/// with optional extra environment variables.
+fn land_env(fx: &Fx, agent: &str, extra_env: &[(&str, &str)]) -> String {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_susi-tools"));
+    cmd.current_dir(fx.clone_of(agent))
         .env("GIT_CONFIG_GLOBAL", fx.root.join("gitconfig"))
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("SUSI_AGENT", agent)
         .env("COMPUTERNAME", "test-host")
         .env("CARGO_TARGET_DIR", fx.root.join("land-target"))
-        .args(["land"])
-        .output()
-        .unwrap();
+        .args(["land"]);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().unwrap();
     let said = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -1500,6 +1513,11 @@ fn land(fx: &Fx, agent: &str) -> String {
     );
     assert!(out.status.success(), "{said}");
     said
+}
+
+/// `susi-tools land` in `agent`'s clone, building in a target folder of the fixture's own.
+fn land(fx: &Fx, agent: &str) -> String {
+    land_env(fx, agent, &[])
 }
 
 #[test]
@@ -1576,6 +1594,37 @@ fn a_host_lands_what_passes_its_gates_and_tells_once_what_does_not() {
         item.contains("\"kind\": \"answer\"") && item.contains("\"to\": \"alpha\""),
         "{item}"
     );
+    // Re-running land on the same unchanged failing commit must not spam the Board again.
+    let posts_after_fail = board_count(&fx);
+    assert!(land(&fx, "beta").contains("nothing to land"));
+    assert_eq!(board_count(&fx), posts_after_fail);
+
+    // A speed-only refusal tells the agent once, does not spam on repeated slow runs, and still
+    // lands automatically once the warm line or host recovers.
+    commit_crate(&fx, "alpha", true, "T-A-1");
+    fx.ok("alpha", &["ship"]);
+    let over = land_env(&fx, "beta", &[("SUSI_GATES_LINE_SECONDS", "0.0001")]);
+    assert!(
+        over.contains("not landed") && over.contains("speed"),
+        "{over}"
+    );
+    let posts_after_speed = board_count(&fx);
+    let repeat_over = land_env(&fx, "beta", &[("SUSI_GATES_LINE_SECONDS", "0.0001")]);
+    assert!(repeat_over.contains("nothing to land"), "{repeat_over}");
+    assert_eq!(
+        board_count(&fx),
+        posts_after_speed,
+        "repeated speed refusal must not spam the Board"
+    );
+    let recovered = land_env(&fx, "beta", &[("SUSI_GATES_LINE_SECONDS", "30")]);
+    assert!(
+        recovered.contains("landed") && recovered.contains("refs/agents/alpha"),
+        "{recovered}"
+    );
+    assert_eq!(
+        fx.origin_ref("refs/heads/main"),
+        Some(fx.git(&alpha, &["rev-parse", "HEAD"]))
+    );
 }
 
 #[test]
@@ -1593,6 +1642,36 @@ fn a_host_does_not_land_work_that_main_has_moved_past() {
     assert!(said.contains("main moved on"), "{said}");
     assert_eq!(fx.origin_ref("refs/heads/main"), main);
     assert!(last_item(&fx).contains("Not landed: main moved past"));
+
+    // Repeating land while `refs/agents/alpha` stays at the same stale OID (even as `main`
+    // advances again) must not post duplicate `Not landed` items to the Board.
+    let posts_after_first = board_count(&fx);
+    assert!(land(&fx, "beta").contains("nothing to land"));
+    assert_eq!(board_count(&fx), posts_after_first);
+    commit_work(&fx, "beta", "src/b2.rs", "T-A-3");
+    fx.ok("beta", &["ship"]);
+    let posts_after_main_moved = board_count(&fx);
+    assert!(land(&fx, "beta").contains("nothing to land"));
+    assert_eq!(board_count(&fx), posts_after_main_moved);
+
+    // Pushing a fresh OID on `refs/agents/alpha` (still behind `main`) reports immediately once,
+    // then goes quiet again.
+    commit_work(&fx, "alpha", "src/a2.rs", "T-A-1");
+    let fresh_tip = fx.git(&alpha, &["rev-parse", "HEAD"]);
+    fx.git(
+        &alpha,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{fresh_tip}:refs/agents/alpha"),
+        ],
+    );
+    let fresh = land(&fx, "beta");
+    assert!(fresh.contains("main moved on"), "{fresh}");
+    assert_eq!(board_count(&fx), posts_after_main_moved + 1);
+    assert!(land(&fx, "beta").contains("nothing to land"));
+    assert_eq!(board_count(&fx), posts_after_main_moved + 1);
 }
 
 #[test]

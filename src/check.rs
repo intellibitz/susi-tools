@@ -11,31 +11,54 @@ use crate::git::Repo;
 const BOARD_SNAPSHOT: &str = "refs/susi-tools/remote/board/";
 const LOOK_BACK: usize = 60;
 
-/// The newest `limit` items of the remote's Board, oldest first, fetched by name only. An item
-/// that is not a Board item (not JSON, or of another schema) is not shown.
+/// The newest `limit` items of the remote's Board, oldest first, fetching only immutable OIDs
+/// that are not already in the local object store. An item that is not a Board item (not JSON,
+/// or of another schema) is not shown.
 pub fn recent_items(
     repo: &Repo,
     remote: &str,
     limit: usize,
 ) -> Result<(Vec<board::Item>, u64), String> {
     let numbered = board::numbered(repo.remote_refs(remote, &["refs/board/items/*"])?);
+    recent_items_from(repo, remote, &numbered, limit)
+}
+
+fn recent_items_from(
+    repo: &Repo,
+    remote: &str,
+    numbered: &[(u64, String)],
+    limit: usize,
+) -> Result<(Vec<board::Item>, u64), String> {
     let last = numbered.last().map_or(0, |(n, _)| *n);
     let chosen = &numbered[numbered.len().saturating_sub(limit)..];
     if chosen.is_empty() {
         return Ok((Vec::new(), 0));
     }
-    let mut args: Vec<String> = vec![
-        "fetch".into(),
-        "--quiet".into(),
-        "--no-tags".into(),
-        remote.into(),
-    ];
-    for (n, _) in chosen {
-        args.push(format!("+{}{n}:{BOARD_SNAPSHOT}{n}", board::ITEMS));
-    }
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    repo.read(&refs)?;
     let oids: Vec<String> = chosen.iter().map(|(_, oid)| oid.clone()).collect();
+    // Board blobs are content-addressed and immutable: check which OIDs are already present
+    // locally in one `cat-file --batch-check` so `git fetch` fetches only missing items (or is
+    // skipped completely when every chosen item is already local).
+    let local_types = repo.object_types(&oids)?;
+    let missing: Vec<u64> = chosen
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (n, _))| {
+            (local_types.get(i).and_then(Option::as_deref) != Some("blob")).then_some(*n)
+        })
+        .collect();
+    if !missing.is_empty() {
+        let mut args: Vec<String> = vec![
+            "fetch".into(),
+            "--quiet".into(),
+            "--no-tags".into(),
+            remote.into(),
+        ];
+        for n in missing {
+            args.push(format!("+{}{n}:{BOARD_SNAPSHOT}{n}", board::ITEMS));
+        }
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        repo.read(&refs)?;
+    }
     let blobs = repo.blobs(&oids)?;
     let mut items = Vec::new();
     for ((n, _), blob) in chosen.iter().zip(blobs) {
@@ -149,8 +172,13 @@ fn show_for_you(
 }
 
 /// After ship posts Landed: what the Board addressed to `agent` that this clone has not shown it.
+/// Reuses the Board ref list from `ship`'s immediately preceding `board::post` when available so
+/// `ship` does not run a second back-to-back `ls-remote`.
 pub fn print_for_you_since_last(repo: &Repo, remote: &str, agent: &str) -> Result<(), String> {
-    let (items, last) = recent_items(repo, remote, LOOK_BACK)?;
+    let (items, last) = match board::take_cached_refs(repo, remote) {
+        Some(numbered) => recent_items_from(repo, remote, &numbered, LOOK_BACK)?,
+        None => recent_items(repo, remote, LOOK_BACK)?,
+    };
     let me = agent.to_ascii_lowercase();
     let token = crate::agent::token(agent).unwrap_or_default();
     let landed = items
@@ -178,36 +206,51 @@ pub fn board_check(repo: &Repo, remote: &str, agent: &str) -> Result<(), String>
 
 pub fn workflow_check(repo: &Repo, remote: &str, board: &Repo, agent: &str) -> Result<(), String> {
     let main = crate::tasks::fetch_main(repo, remote)?;
-    let head = repo.read(&["rev-parse", "HEAD"])?.trim().to_owned();
-    let tip = repo.read(&["rev-parse", &main])?.trim().to_owned();
-    let behind = repo
-        .read(&["rev-list", "--count", &format!("{head}..{tip}")])?
-        .trim()
-        .parse::<u64>()
-        .unwrap_or(0);
-    let ahead = repo
-        .read(&["rev-list", "--count", &format!("{tip}..{head}")])?
-        .trim()
-        .parse::<u64>()
-        .unwrap_or(0);
-    let dirty = !repo
-        .read(&["status", "--porcelain", "--untracked-files=no"])?
-        .trim()
-        .is_empty();
+    let ids = repo.read(&["rev-parse", "HEAD", &main])?;
+    let mut ids = ids.lines().map(str::trim);
+    let (Some(head), Some(tip)) = (ids.next(), ids.next()) else {
+        return Err("git rev-parse did not name HEAD and main".into());
+    };
+    let (ahead, behind) = if head == tip {
+        (0, 0)
+    } else {
+        let counts = repo.read(&[
+            "rev-list",
+            "--left-right",
+            "--count",
+            &format!("{head}...{tip}"),
+        ])?;
+        let mut parts = counts.split_whitespace();
+        let ahead = parts
+            .next()
+            .and_then(|n| n.parse::<u64>().ok())
+            .unwrap_or(0);
+        let behind = parts
+            .next()
+            .and_then(|n| n.parse::<u64>().ok())
+            .unwrap_or(0);
+        (ahead, behind)
+    };
     if behind == 0 {
         println!("up to date with {remote}'s main ({})", &tip[..12]);
-    } else if ahead == 0 && !dirty {
-        repo.read(&["merge", "--ff-only", "--quiet", &main])?;
-        println!(
-            "fast-forwarded {behind} commit(s) to {remote}'s main ({})",
-            &tip[..12]
-        );
-    } else if dirty {
-        println!(
-            "{behind} commit(s) behind {remote}'s main; not merged: you have uncommitted changes"
-        );
     } else {
-        println!("{behind} commit(s) behind and {ahead} ahead of {remote}'s main: merge it (`git merge {main}`)");
+        let dirty = !repo
+            .read(&["status", "--porcelain", "--untracked-files=no"])?
+            .trim()
+            .is_empty();
+        if ahead == 0 && !dirty {
+            repo.read(&["merge", "--ff-only", "--quiet", &main])?;
+            println!(
+                "fast-forwarded {behind} commit(s) to {remote}'s main ({})",
+                &tip[..12]
+            );
+        } else if dirty {
+            println!(
+                "{behind} commit(s) behind {remote}'s main; not merged: you have uncommitted changes"
+            );
+        } else {
+            println!("{behind} commit(s) behind and {ahead} ahead of {remote}'s main: merge it (`git merge {main}`)");
+        }
     }
     if ahead > 0 {
         println!("{ahead} commit(s) of yours are not on main yet: ship them (`susi-tools ship`)");

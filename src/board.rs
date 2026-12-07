@@ -94,13 +94,28 @@ fn render(post: &Post<'_>, n: u64, prev: &str, host: &str, now: i64) -> Vec<u8> 
     text.into_bytes()
 }
 
+type BoardKey = (std::path::PathBuf, String);
+type RefList = Vec<(u64, String)>;
+
 thread_local! {
     /// The item this run last posted, by Board (git directory and remote): a second post in the
     /// same run (`tasks start` posts Landed, then the claim) first tries the number after it,
     /// naming it, without listing the Board again. The push still only creates a ref that does
     /// not exist yet, so a number someone took meanwhile is refused and the Board is listed.
-    static LAST_POSTED: std::cell::RefCell<std::collections::HashMap<(std::path::PathBuf, String), (u64, String)>> =
+    static LAST_POSTED: std::cell::RefCell<std::collections::HashMap<BoardKey, (u64, String)>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
+    /// The sorted `(number, oid)` list from the most recent `post()` on a Board in this process,
+    /// including the item just posted. Consumed by `check::print_for_you_since_last` right after
+    /// `ship` posts Landed so `ship` avoids a second back-to-back full `ls-remote`.
+    static LAST_REFS: std::cell::RefCell<std::collections::HashMap<BoardKey, RefList>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Take the in-process Board ref list cached by an immediately preceding `post()` on the same
+/// `(repo, remote)`, if any.
+pub fn take_cached_refs(repo: &Repo, remote: &str) -> Option<Vec<(u64, String)>> {
+    let key = (repo.git_dir().to_path_buf(), remote.to_owned());
+    LAST_REFS.with(|refs| refs.borrow_mut().remove(&key))
 }
 
 /// Post one item on `remote`'s Board: the next free number, naming the item before it. Two
@@ -117,11 +132,17 @@ pub fn post(repo: &Repo, remote: &str, post: &Post<'_>) -> Result<(u64, String),
     let board_key = (repo.git_dir().to_path_buf(), remote.to_owned());
     let mut guess = LAST_POSTED.with(|last| last.borrow().get(&board_key).cloned());
     for attempt in 0..12u32 {
+        let mut listed = None;
         let (n, prev) = match guess.take() {
             Some((last, oid)) => (last + 1, oid),
-            None => numbered(repo.remote_refs(remote, &["refs/board/items/*"])?)
-                .last()
-                .map_or((1, String::new()), |(n, oid)| (n + 1, oid.clone())),
+            None => {
+                let all = numbered(repo.remote_refs(remote, &["refs/board/items/*"])?);
+                let next = all
+                    .last()
+                    .map_or((1, String::new()), |(n, oid)| (n + 1, oid.clone()));
+                listed = Some(all);
+                next
+            }
         };
         let bytes = render(post, n, &prev, &host, crate::time::now_unix());
         let oid = repo.write_blob(&bytes)?;
@@ -133,11 +154,24 @@ pub fn post(repo: &Repo, remote: &str, post: &Post<'_>) -> Result<(u64, String),
         match repo.push_atomic(remote, &[update])? {
             PushOutcome::Done => {
                 LAST_POSTED.with(|last| {
-                    last.borrow_mut().insert(board_key, (n, oid.clone()));
+                    last.borrow_mut()
+                        .insert(board_key.clone(), (n, oid.clone()));
+                });
+                LAST_REFS.with(|refs| {
+                    let mut map = refs.borrow_mut();
+                    if let Some(mut all) = listed {
+                        all.push((n, oid.clone()));
+                        map.insert(board_key, all);
+                    } else if let Some(existing) = map.get_mut(&board_key) {
+                        existing.push((n, oid.clone()));
+                    }
                 });
                 return Ok((n, oid));
             }
             PushOutcome::Stale => {
+                LAST_REFS.with(|refs| {
+                    refs.borrow_mut().remove(&board_key);
+                });
                 std::thread::sleep(std::time::Duration::from_millis(
                     40 + u64::from(attempt) * 60 + u64::from(std::process::id() % 50),
                 ));

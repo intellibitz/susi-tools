@@ -5,8 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-#[path = "../src/git_program.rs"]
-mod git_program;
+use crate::git_program;
 
 struct WorkspaceFixture {
     root: PathBuf,

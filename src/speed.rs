@@ -318,8 +318,12 @@ pub fn run(repo: &Repo, cfg: &Config<'_>) -> Result<Report, String> {
         .unwrap_or_else(|| work.join("target"));
     let customer_target = base_target.join("no-default-features");
     let featured = info.has_features.then(|| info.featured.clone());
-    let (suite, customer, rest) = std::thread::scope(|scope| {
-        let suite = scope.spawn(|| {
+    let (default_target, customer, rest) = std::thread::scope(|scope| {
+        // Both `nextest` and `clippy` lock the default `CARGO_TARGET_DIR` (`.cargo-lock`): run
+        // them sequentially in one lane so neither waits on the other's build lock, while the
+        // customer suite (separate target dir) and non-target checks (`fmt`, `git`, `workflow`)
+        // run side by side.
+        let default_target = scope.spawn(|| {
             let warmup = [
                 "nextest",
                 "run",
@@ -334,12 +338,24 @@ pub fn run(repo: &Repo, cfg: &Config<'_>) -> Result<Report, String> {
                 .then_some(crate::gates::GATES_PROFILE);
             let args = crate::gates::whole_suite_args(profile);
             let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            vec![measure_cargo(
-                &format!("cargo {}", refs.join(" ")),
+            let suite = measure_cargo(&format!("cargo {}", refs.join(" ")), &work, &refs, None);
+            let clippy_args = [
+                "clippy",
+                "--workspace",
+                "--all-targets",
+                "--offline",
+                "--locked",
+                "--",
+                "-D",
+                "warnings",
+            ];
+            let clippy = measure_cargo(
+                "cargo clippy --workspace --all-targets --offline --locked -- -D warnings",
                 &work,
-                &refs,
+                &clippy_args,
                 None,
-            )]
+            );
+            (suite, clippy)
         });
         let customer = scope.spawn(|| {
             let Some(packages) = &featured else {
@@ -362,23 +378,7 @@ pub fn run(repo: &Repo, cfg: &Config<'_>) -> Result<Report, String> {
             )]
         });
         let rest = scope.spawn(|| {
-            let clippy_args = [
-                "clippy",
-                "--workspace",
-                "--all-targets",
-                "--offline",
-                "--locked",
-                "--",
-                "-D",
-                "warnings",
-            ];
             vec![
-                measure_cargo(
-                    "cargo clippy --workspace --all-targets --offline --locked -- -D warnings",
-                    &work,
-                    &clippy_args,
-                    None,
-                ),
                 measure_cargo(
                     "cargo fmt --all --check",
                     &work,
@@ -391,13 +391,18 @@ pub fn run(repo: &Repo, cfg: &Config<'_>) -> Result<Report, String> {
             ]
         });
         (
-            suite.join().unwrap_or_default(),
+            default_target.join().ok(),
             customer.join().unwrap_or_default(),
             rest.join().unwrap_or_default(),
         )
     });
-    warm.extend(suite);
-    warm.extend(customer);
+    if let Some((suite, clippy)) = default_target {
+        warm.push(suite);
+        warm.extend(customer);
+        warm.push(clippy);
+    } else {
+        warm.extend(customer);
+    }
     warm.extend(rest);
 
     // 8. Optional cold build into a throwaway target directory (never the agent's own).

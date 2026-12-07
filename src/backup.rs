@@ -85,9 +85,13 @@ pub fn spawn(repo: &Repo, remote: &str, head: &str) -> bool {
 /// The detached half: the records from `remote`, then `head` and the records to each backup.
 pub fn push(repo: &Repo, remote: &str, head: &str) -> Result<(), String> {
     let carried = carried(crate::githook::is_public(repo));
-    let mut fetch = vec!["fetch", "--quiet", "--no-tags", remote];
-    fetch.extend(carried);
-    let fetched = repo.read(&fetch);
+    let fetched = if carried.is_empty() {
+        Ok(String::new())
+    } else {
+        let mut fetch = vec!["fetch", "--quiet", "--no-tags", remote];
+        fetch.extend(carried);
+        repo.read(&fetch)
+    };
     let main = format!("{head}:refs/heads/main");
     let mut failed = Vec::new();
     for url in urls(repo) {

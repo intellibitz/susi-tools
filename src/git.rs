@@ -314,6 +314,47 @@ impl Repo {
             .collect())
     }
 
+    /// The object type (`blob`, `commit`, `tree`, `tag`) of many object specs in one
+    /// `git cat-file --batch-check` process, in the order asked. Missing or unpeelable specs are
+    /// `None`.
+    pub fn object_types(&self, specs: &[String]) -> Result<Vec<Option<String>>, String> {
+        if specs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut child = self
+            .command()
+            .args(["cat-file", "--batch-check=%(objecttype)"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("cannot run git cat-file: {e}"))?;
+        let mut stdin = child.stdin.take().ok_or("git cat-file has no input")?;
+        let mut request = String::with_capacity(specs.iter().map(|s| s.len() + 1).sum());
+        for spec in specs {
+            request.push_str(spec);
+            request.push('\n');
+        }
+        let writer = std::thread::spawn(move || stdin.write_all(request.as_bytes()));
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("git cat-file: {e}"))?;
+        let _ = writer.join();
+        if !out.status.success() {
+            return Err(format!(
+                "git cat-file --batch-check failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|line| {
+                let trimmed = line.trim();
+                (!trimmed.is_empty() && !trimmed.contains(' ')).then(|| trimmed.to_owned())
+            })
+            .collect())
+    }
+
     /// The contents of many objects in one `git cat-file --batch` process, in the order asked.
     /// A missing object is `None`.
     pub fn blobs(&self, oids: &[String]) -> Result<Vec<Option<Vec<u8>>>, String> {
@@ -434,11 +475,13 @@ mod tests {
             "origin",
             "+refs/heads/main:refs/susi-tools/remote/main",
             "+refs/claims/*:refs/susi-tools/remote/claims/*",
+            "+refs/lead/*:refs/susi-tools/remote/leads/*",
         ]
         .join("\u{1f}");
-        // A Board item is not in the claims fetch; a claim and main are.
+        // A Board item is not in the claims fetch; a claim, the lead ref, and main are.
         assert!(!fetch_covers(&claims, "origin", &["refs/board/items/7"]));
         assert!(fetch_covers(&claims, "origin", &["refs/claims/T-A-1"]));
+        assert!(fetch_covers(&claims, "origin", &["refs/lead/current"]));
         assert!(fetch_covers(&claims, "origin", &["refs/heads/main"]));
         assert!(!fetch_covers(&claims, "origin", &["refs/heads/mainline"]));
         // Another remote's fetch is never stale for this push; a fetch of the configured

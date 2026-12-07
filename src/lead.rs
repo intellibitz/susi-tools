@@ -12,7 +12,7 @@ use crate::json::{self, Json};
 
 /// The lead's claim on the Board's repository.
 pub const LEAD_REF: &str = "refs/lead/current";
-const LEAD_SNAPSHOT: &str = "refs/susi-tools/remote/lead";
+const LEAD_SNAPSHOT: &str = "refs/susi-tools/remote/leads/current";
 /// A lead's claim lasts a working session unless asked otherwise.
 pub const DEFAULT_HOURS: i64 = 8;
 const BRICKS: &str = ".agents/bricks.json";
@@ -49,22 +49,17 @@ impl Lead {
     }
 }
 
-/// The lead's claim as the remote has it now, and the object it is.
+/// The lead's claim as the remote has it now, and the object it is. Fetched in one round-trip
+/// alongside `main` and claims (`claims::fetch`) so `susi-tools lead` avoids extra fetches.
 pub fn current(board: &Repo, remote: &str) -> Result<Option<(String, Lead)>, String> {
-    let Some((_, oid)) = board
-        .remote_refs(remote, &[LEAD_REF])?
-        .into_iter()
-        .find(|(name, _)| name == LEAD_REF)
+    crate::claims::fetch(board, remote)?;
+    let Some(oid) = board
+        .try_read(&["rev-parse", "-q", "--verify", LEAD_SNAPSHOT])
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
     else {
         return Ok(None);
     };
-    board.read(&[
-        "fetch",
-        "--quiet",
-        "--no-tags",
-        remote,
-        &format!("+{LEAD_REF}:{LEAD_SNAPSHOT}"),
-    ])?;
     let blob = board
         .blobs(std::slice::from_ref(&oid))?
         .into_iter()
