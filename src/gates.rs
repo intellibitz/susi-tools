@@ -302,25 +302,11 @@ pub fn run(work: &Path, targets: &[String]) -> Result<Outcome, String> {
         walks_tail
     } else {
         let cross_started = Instant::now();
-        // Each cross step in its own thread: host and customer use different folders.
-        let cross_gates = std::thread::scope(|scope| {
-            let handles: Vec<_> = cross_steps
-                .iter()
-                .map(|s| scope.spawn(move || run_step(work, s)))
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| {
-                    h.join().unwrap_or_else(|_| Gate {
-                        name: "cross".to_owned(),
-                        command: String::new(),
-                        seconds: 0.0,
-                        ok: false,
-                        tail: "cross step panicked".to_owned(),
-                    })
-                })
-                .collect::<Vec<Gate>>()
-        });
+        // Steps sharing a build folder (such as a nested workspace's host Clippy and tests) run
+        // sequentially in one lane so Cargo never blocks on its build lock; distinct targets run
+        // side by side.
+        let cross_lanes = group_steps_by_target(cross_steps);
+        let cross_gates = run_lanes(work, &cross_lanes);
         gates.extend(cross_gates);
         Some(walks_tail.unwrap_or(0.0) + cross_started.elapsed().as_secs_f64())
     };
@@ -373,6 +359,26 @@ pub fn has_passed_tree(repo: &crate::git::Repo, tree: &str) -> bool {
                 &format!("{GATED_PREFIX}{tree}"),
             ])
             .is_some()
+}
+
+/// Groups steps sharing the same `Some(CARGO_TARGET_DIR)` into one sequential lane so parallel
+/// threads never contend on the same Cargo build directory lock, while steps targeting distinct
+/// folders (or no target folder, like `cargo fmt`) keep their own parallel lane.
+fn group_steps_by_target(steps: Vec<Step>) -> Vec<Vec<Step>> {
+    let mut lanes: Vec<Vec<Step>> = Vec::with_capacity(steps.len());
+    for step in steps {
+        if let Some(target) = step.target.as_ref() {
+            if let Some(lane) = lanes
+                .iter_mut()
+                .find(|lane| lane.first().and_then(|s| s.target.as_ref()) == Some(target))
+            {
+                lane.push(step);
+                continue;
+            }
+        }
+        lanes.push(vec![step]);
+    }
+    lanes
 }
 
 fn run_lanes(work: &Path, lanes: &[Vec<Step>]) -> Vec<Gate> {
@@ -714,11 +720,13 @@ fn apart_steps(base: &Path, dir: &str, targets: &[String]) -> Vec<Step> {
         Step {
             name: "tests, a workspace apart",
             args: with(&[
-                "test",
+                "nextest",
+                "run",
                 "--offline",
                 "--locked",
                 "--manifest-path",
                 "<manifest>",
+                "--no-tests=pass",
             ]),
             directory: None,
             target,
@@ -1172,11 +1180,13 @@ mod tests {
         assert_eq!(
             steps[2].args,
             [
-                "test",
+                "nextest",
+                "run",
                 "--offline",
                 "--locked",
                 "--manifest-path",
-                "apart/Cargo.toml"
+                "apart/Cargo.toml",
+                "--no-tests=pass",
             ]
         );
         assert_eq!(
@@ -1279,6 +1289,22 @@ mod tests {
                 "-D",
                 "warnings",
             ]
+        );
+
+        let grouped = group_steps_by_target(steps);
+        assert_eq!(
+            grouped.len(),
+            3,
+            "host clippy and tests share one lane while format and cross clippy run apart"
+        );
+        assert_eq!(lane_names(&grouped[0]), ["format, a workspace apart"]);
+        assert_eq!(
+            lane_names(&grouped[1]),
+            ["clippy, a workspace apart", "tests, a workspace apart"]
+        );
+        assert_eq!(
+            lane_names(&grouped[2]),
+            ["clippy, every product target, a workspace apart"]
         );
     }
 
