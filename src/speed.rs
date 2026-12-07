@@ -16,6 +16,7 @@
 
 use crate::git::Repo;
 use crate::json::{self, Json};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -435,17 +436,21 @@ pub fn run(repo: &Repo, cfg: &Config<'_>) -> Result<Report, String> {
 
 struct WorkspaceInfo {
     has_features: bool,
-    /// The packages that declare features, by name; empty when only a manifest scan saw them.
+    /// Workspace packages whose compilation changes under `--no-default-features` (the transitive
+    /// closure of non-empty `default` features and their workspace `pkg/feat` edges); empty when
+    /// only a manifest scan saw features.
     featured: Vec<String>,
+    /// All workspace member package names reported by `cargo metadata --no-deps` (empty on
+    /// fallback when metadata cannot run).
+    packages: Vec<String>,
     touch_file: Option<PathBuf>,
 }
 
-/// The packages whose build changes with `--no-default-features`: `None` when none declares a
-/// feature, `Some` of their names otherwise (empty when they could not be named, and the whole
-/// workspace stands in for them).
-pub fn featured_packages(work: &Path) -> Option<Vec<String>> {
+/// The workspace packages whose build changes with `--no-default-features` (`None` when none has a
+/// non-empty default feature), alongside all workspace member package names for parallel `fmt`.
+pub fn workspace_packages(work: &Path) -> (Option<Vec<String>>, Vec<String>) {
     let info = inspect_workspace(work);
-    info.has_features.then_some(info.featured)
+    (info.has_features.then_some(info.featured), info.packages)
 }
 
 /// Inspect the workspace with `cargo metadata --no-deps`, falling back to simple file scanning
@@ -457,8 +462,157 @@ fn inspect_workspace(work: &Path) -> WorkspaceInfo {
     WorkspaceInfo {
         has_features: manifest_mentions_features(&work.join("Cargo.toml")),
         featured: Vec::new(),
+        packages: Vec::new(),
         touch_file: fallback_touch_file(work),
     }
+}
+
+/// Workspace packages whose compiled code actually changes under `--no-default-features`: every
+/// workspace member with a non-empty `features["default"]`, plus any workspace member reachable
+/// through feature activations (`pkg/feat`, `pkg?/feat`, or optional deps carrying `features`).
+fn featured_from_packages(packages: &[Json]) -> Vec<String> {
+    let names: Vec<String> = packages.iter().map(|pkg| pkg.text("name")).collect();
+    let by_name: HashMap<&str, usize> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (name.as_str(), i))
+        .collect();
+    let features: Vec<HashMap<String, Vec<String>>> = packages
+        .iter()
+        .map(|pkg| match pkg.get("features") {
+            Some(Json::Object(entries)) => entries
+                .iter()
+                .map(|(k, v)| {
+                    let vals = match v {
+                        Json::Array(items) => items
+                            .iter()
+                            .filter_map(|item| item.as_str().map(str::to_owned))
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    (k.clone(), vals)
+                })
+                .collect(),
+            _ => HashMap::new(),
+        })
+        .collect();
+    struct WsDep {
+        target: usize,
+        optional: bool,
+        features: Vec<String>,
+    }
+    let deps: Vec<HashMap<String, Vec<WsDep>>> = packages
+        .iter()
+        .map(|pkg| {
+            let mut map: HashMap<String, Vec<WsDep>> = HashMap::new();
+            let Some(Json::Array(items)) = pkg.get("dependencies") else {
+                return map;
+            };
+            for dep in items {
+                let dep_name = dep.text("name");
+                let Some(&target) = by_name.get(dep_name.as_str()) else {
+                    continue;
+                };
+                let key = dep
+                    .get("rename")
+                    .and_then(Json::as_str)
+                    .unwrap_or(dep_name.as_str())
+                    .to_owned();
+                let optional = matches!(dep.get("optional"), Some(Json::Bool(true)));
+                let dep_feats = dep.str_list("features");
+                map.entry(key).or_default().push(WsDep {
+                    target,
+                    optional,
+                    features: dep_feats,
+                });
+            }
+            map
+        })
+        .collect();
+
+    let mut affected = vec![false; packages.len()];
+    let mut visited: HashSet<(usize, String)> = HashSet::new();
+    let mut queue: Vec<(usize, String)> = Vec::new();
+    for (i, feats) in features.iter().enumerate() {
+        if feats.get("default").is_some_and(|items| !items.is_empty()) {
+            affected[i] = true;
+            if visited.insert((i, "default".to_owned())) {
+                queue.push((i, "default".to_owned()));
+            }
+        }
+    }
+
+    while let Some((pkg_idx, feat)) = queue.pop() {
+        let Some(items) = features[pkg_idx].get(&feat) else {
+            continue;
+        };
+        for item in items {
+            if let Some(dep_key) = item.strip_prefix("dep:") {
+                if let Some(entries) = deps[pkg_idx].get(dep_key) {
+                    for dep in entries {
+                        if dep.optional && !dep.features.is_empty() {
+                            affected[dep.target] = true;
+                            for f in &dep.features {
+                                if visited.insert((dep.target, f.clone())) {
+                                    queue.push((dep.target, f.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if let Some((raw_dep, subfeat)) = item.split_once('/') {
+                let weak = raw_dep.ends_with('?');
+                let dep_key = raw_dep.strip_suffix('?').unwrap_or(raw_dep);
+                let mut resolved = false;
+                if let Some(entries) = deps[pkg_idx].get(dep_key) {
+                    for dep in entries {
+                        resolved = true;
+                        affected[dep.target] = true;
+                        if visited.insert((dep.target, subfeat.to_owned())) {
+                            queue.push((dep.target, subfeat.to_owned()));
+                        }
+                        if !weak && dep.optional {
+                            for f in &dep.features {
+                                if visited.insert((dep.target, f.clone())) {
+                                    queue.push((dep.target, f.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+                if !resolved {
+                    if let Some(&target_idx) = by_name.get(dep_key) {
+                        affected[target_idx] = true;
+                        if visited.insert((target_idx, subfeat.to_owned())) {
+                            queue.push((target_idx, subfeat.to_owned()));
+                        }
+                    }
+                }
+            } else {
+                if features[pkg_idx].contains_key(item) && visited.insert((pkg_idx, item.clone())) {
+                    queue.push((pkg_idx, item.clone()));
+                }
+                if let Some(entries) = deps[pkg_idx].get(item) {
+                    for dep in entries {
+                        if dep.optional && !dep.features.is_empty() {
+                            affected[dep.target] = true;
+                            for f in &dep.features {
+                                if visited.insert((dep.target, f.clone())) {
+                                    queue.push((dep.target, f.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    names
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, name)| affected[i].then_some(name))
+        .collect()
 }
 
 fn inspect_from_metadata(work: &Path) -> Option<WorkspaceInfo> {
@@ -483,16 +637,8 @@ fn inspect_from_metadata(work: &Path) -> Option<WorkspaceInfo> {
         Some(Json::Array(items)) => items,
         _ => return None,
     };
-    let featured: Vec<String> = packages
-        .iter()
-        .filter(|pkg| {
-            matches!(
-                pkg.get("features"),
-                Some(Json::Object(entries)) if !entries.is_empty()
-            )
-        })
-        .map(|pkg| pkg.text("name"))
-        .collect();
+    let all_packages: Vec<String> = packages.iter().map(|pkg| pkg.text("name")).collect();
+    let featured = featured_from_packages(packages);
     let has_features = !featured.is_empty();
     let root_manifest = canonical(&work.join("Cargo.toml"));
     let root_work = canonical(work);
@@ -540,6 +686,7 @@ fn inspect_from_metadata(work: &Path) -> Option<WorkspaceInfo> {
     Some(WorkspaceInfo {
         has_features,
         featured,
+        packages: all_packages,
         touch_file: best.map(|(_, p)| p).or_else(|| fallback_touch_file(work)),
     })
 }
@@ -950,5 +1097,106 @@ mod tests {
         );
         assert_eq!(parsed.get("warm_over_line").and_then(Json::as_i64), Some(1));
         assert_eq!(parsed.get("warm_failed").and_then(Json::as_i64), Some(0));
+    }
+
+    #[test]
+    fn featured_packages_skips_empty_and_test_only_features() {
+        let meta = json::parse(
+            r#"[
+                {"name": "brick", "features": {"testing": []}, "dependencies": []},
+                {"name": "store", "features": {"test-support": []}, "dependencies": []},
+                {"name": "checker", "features": {"testing": ["kit/testing"]}, "dependencies": []},
+                {"name": "kit", "features": {"testing": []}, "dependencies": []},
+                {"name": "empty-def", "features": {"default": [], "extra": []}, "dependencies": []},
+                {"name": "plain", "features": {}, "dependencies": []}
+            ]"#,
+        )
+        .unwrap();
+        let Json::Array(pkgs) = meta else {
+            panic!("expected array");
+        };
+        assert!(featured_from_packages(&pkgs).is_empty());
+    }
+
+    #[test]
+    fn featured_packages_computes_transitive_default_feature_closure() {
+        let meta = json::parse(
+            r#"[
+                {
+                    "name": "app",
+                    "features": {
+                        "default": ["commercial"],
+                        "commercial": ["dep:private-mod", "catalogue/commercial"]
+                    },
+                    "dependencies": [
+                        {"name": "private-mod", "optional": true, "features": []},
+                        {"name": "catalogue", "optional": false, "features": []},
+                        {"name": "kit", "optional": false, "features": ["testing"]}
+                    ]
+                },
+                {"name": "private-mod", "features": {}, "dependencies": []},
+                {"name": "kit", "features": {"testing": []}, "dependencies": []},
+                {"name": "brick", "features": {"testing": []}, "dependencies": []},
+                {
+                    "name": "addons",
+                    "features": {"commercial": []},
+                    "dependencies": []
+                },
+                {
+                    "name": "catalogue",
+                    "features": {
+                        "commercial": ["dep:private-mod", "addons_alias/commercial"]
+                    },
+                    "dependencies": [
+                        {"name": "private-mod", "optional": true, "features": []},
+                        {"name": "addons", "rename": "addons_alias", "optional": false, "features": []}
+                    ]
+                },
+                {
+                    "name": "opt-target",
+                    "features": {"extra": []},
+                    "dependencies": []
+                },
+                {
+                    "name": "weak-root",
+                    "features": {"default": ["dep:opt-target"]},
+                    "dependencies": [
+                        {"name": "opt-target", "optional": true, "features": ["extra"]}
+                    ]
+                }
+            ]"#,
+        )
+        .unwrap();
+        let Json::Array(pkgs) = meta else {
+            panic!("expected array");
+        };
+        assert_eq!(
+            featured_from_packages(&pkgs),
+            vec!["app", "addons", "catalogue", "opt-target", "weak-root"]
+        );
+
+        // External (non-workspace) `pkg/feat` edges stay scoped to the workspace member.
+        let desktop_meta = json::parse(
+            r#"[
+                {
+                    "name": "gui-app",
+                    "features": {
+                        "default": ["commercial"],
+                        "commercial": ["catalogue/commercial"],
+                        "screenshot": ["dep:image"]
+                    },
+                    "dependencies": [
+                        {"name": "catalogue", "optional": false, "features": []},
+                        {"name": "image", "optional": true, "features": []}
+                    ]
+                },
+                {"name": "desktop-helper", "features": {"testing": []}, "dependencies": []}
+            ]"#,
+        )
+        .unwrap();
+        let Json::Array(desktop_pkgs) = desktop_meta else {
+            panic!("expected array");
+        };
+        assert_eq!(featured_from_packages(&desktop_pkgs), vec!["gui-app"]);
     }
 }

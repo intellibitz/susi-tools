@@ -42,7 +42,7 @@ use std::time::Instant;
 
 #[cfg(test)]
 use crate::speed::line_seconds as live_line;
-use crate::speed::{featured_packages, line_seconds};
+use crate::speed::{line_seconds, workspace_packages};
 
 mod copies;
 
@@ -196,11 +196,19 @@ fn load_average() -> Option<String> {
     (three.len() == 3).then(|| three.join(" "))
 }
 
+/// Split multi-package `cargo fmt --check` across parallel chunks when checking more than 2
+/// packages, capped at 8 concurrent `cargo fmt` invocations.
+const FMT_PARALLEL_MIN: usize = 3;
+const FMT_PARALLEL_CAP: usize = 8;
+
 /// One gate to run: its name, cargo's arguments, the target folder and whether it is Susi's
 /// cross-target check.
 struct Step {
     name: &'static str,
     args: Vec<String>,
+    /// When non-empty (and `SUSI_GATES_SERIAL` is off), `format` runs these package chunks in
+    /// parallel via `cargo fmt --check -p ...` instead of one serial `cargo fmt`.
+    fmt_chunks: Vec<Vec<String>>,
     /// Cargo runs from the checkout unless this step names a directory within it.
     directory: Option<PathBuf>,
     target: Option<PathBuf>,
@@ -211,10 +219,33 @@ fn step(name: &'static str, args: &[&str], target: Option<&Path>, cross: bool) -
     Step {
         name,
         args: args.iter().map(|a| (*a).to_owned()).collect(),
+        fmt_chunks: Vec::new(),
         directory: None,
         target: target.map(Path::to_path_buf),
         cross,
     }
+}
+
+/// Partition `packages` into up to `max_chunks` balanced chunks when `packages.len() > 2`, or
+/// return empty when a single `cargo fmt` invocation should be used.
+fn fmt_chunks(packages: &[String], max_chunks: usize) -> Vec<Vec<String>> {
+    if packages.len() < FMT_PARALLEL_MIN {
+        return Vec::new();
+    }
+    let count = packages.len().min(max_chunks.max(1));
+    let mut chunks: Vec<Vec<String>> = (0..count).map(|_| Vec::new()).collect();
+    for (i, pkg) in packages.iter().enumerate() {
+        chunks[i % count].push(pkg.clone());
+    }
+    chunks
+}
+
+fn serial_mode() -> bool {
+    std::env::var_os("SUSI_GATES_SERIAL").is_some_and(|v| v != "0")
+}
+
+fn use_parallel_fmt(step: &Step, serial: bool) -> bool {
+    !step.fmt_chunks.is_empty() && !serial
 }
 
 /// Runs the gates, and re-measures phase 1 once more when every phase-1 gate passed and only the
@@ -250,7 +281,7 @@ fn build_plan(work: &Path, targets: &[String]) -> Result<Plan, String> {
     let base = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| work.join("target"));
-    let featured = featured_packages(work);
+    let (featured, all_packages) = workspace_packages(work);
     let nextest_config = std::fs::read_to_string(work.join(".config/nextest.toml")).ok();
     let has_profile = |name: &str| {
         nextest_config
@@ -272,6 +303,11 @@ fn build_plan(work: &Path, targets: &[String]) -> Result<Plan, String> {
             .as_deref()
             .and_then(|files| packages_of(work, files));
         format.args = format_args(packages.as_deref());
+        let to_chunk = match packages.as_deref() {
+            Some(pkgs) => pkgs,
+            None => &all_packages,
+        };
+        format.fmt_chunks = fmt_chunks(to_chunk, FMT_PARALLEL_CAP);
     }
     if has_profile(GATES_WALKS_PROFILE) {
         plan.cross_steps.push(walks_step());
@@ -411,7 +447,7 @@ fn run_lanes(work: &Path, lanes: &[Vec<Step>]) -> Vec<Gate> {
     // `SUSI_GATES_SERIAL=1` runs the lanes one after another instead of side by side: a host
     // where the parallel lanes' cargo processes contend on the shared target and flake (the
     // Windows laptop, 2026-12-02) gets the same gates, in order.
-    if std::env::var_os("SUSI_GATES_SERIAL").is_some_and(|v| v != "0") {
+    if serial_mode() {
         return lanes
             .iter()
             .flat_map(|lane| lane.iter().map(|s| run_step(work, s)))
@@ -448,6 +484,7 @@ fn walks_step() -> Step {
     Step {
         name: "walks",
         args,
+        fmt_chunks: Vec::new(),
         directory: None,
         target: None,
         cross: false,
@@ -747,6 +784,7 @@ fn apart_steps(base: &Path, dir: &str, targets: &[String]) -> Vec<Step> {
             name: "format, a workspace apart",
             // From the workspace directory rustfmt selects all of its member packages.
             args: owned(["fmt", "--check"]),
+            fmt_chunks: Vec::new(),
             directory: Some(PathBuf::from(dir)),
             target: None,
             cross: false,
@@ -764,6 +802,7 @@ fn apart_steps(base: &Path, dir: &str, targets: &[String]) -> Vec<Step> {
                 "-D",
                 "warnings",
             ]),
+            fmt_chunks: Vec::new(),
             directory: None,
             target: target.clone(),
             cross: false,
@@ -779,6 +818,7 @@ fn apart_steps(base: &Path, dir: &str, targets: &[String]) -> Vec<Step> {
                 "<manifest>",
                 "--no-tests=pass",
             ]),
+            fmt_chunks: Vec::new(),
             directory: None,
             target,
             cross: false,
@@ -790,6 +830,7 @@ fn apart_steps(base: &Path, dir: &str, targets: &[String]) -> Vec<Step> {
         steps.push(Step {
             name: "clippy, every product target, a workspace apart",
             args: host_clippy_args(&flags),
+            fmt_chunks: Vec::new(),
             directory: None,
             target: Some(base.join("apart-cross").join(dir)),
             cross: true,
@@ -933,6 +974,7 @@ fn plan(
     let tests = vec![Step {
         name: "tests",
         args: whole_suite_args(profiles.whole),
+        fmt_chunks: Vec::new(),
         directory: None,
         target: None,
         cross: false,
@@ -942,6 +984,7 @@ fn plan(
     lints.push(Step {
         name: "clippy",
         args: host_clippy_args(&[]),
+        fmt_chunks: Vec::new(),
         directory: None,
         target: None,
         cross: false,
@@ -952,6 +995,7 @@ fn plan(
         customer_lane.push(Step {
             name: "tests, no default features",
             args: customer_suite_args(packages, profiles.no_default),
+            fmt_chunks: Vec::new(),
             directory: None,
             target: Some(customer.clone()),
             cross: false,
@@ -959,6 +1003,7 @@ fn plan(
         customer_lane.push(Step {
             name: "clippy, no default features",
             args: customer_clippy_args(Some(packages), &[]),
+            fmt_chunks: Vec::new(),
             directory: None,
             target: Some(customer.clone()),
             cross: false,
@@ -970,6 +1015,7 @@ fn plan(
         cross_steps.push(Step {
             name: "clippy, every product target",
             args: host_clippy_args(&cross_refs),
+            fmt_chunks: Vec::new(),
             directory: None,
             target: None,
             cross: true,
@@ -978,6 +1024,7 @@ fn plan(
             cross_steps.push(Step {
                 name: "clippy, every product target, no default features",
                 args: customer_clippy_args(featured, &cross_refs),
+                fmt_chunks: Vec::new(),
                 directory: None,
                 target: Some(customer.clone()),
                 cross: true,
@@ -991,7 +1038,78 @@ fn plan(
     }
 }
 
+fn run_parallel_fmt(work: &Path, step: &Step) -> Gate {
+    let directory = step.directory.as_ref().map(|dir| work.join(dir));
+    let cwd = directory.as_deref().unwrap_or(work);
+    let total: usize = step.fmt_chunks.iter().map(Vec::len).sum();
+    let all_flag = if step.args.iter().any(|a| a == "--all") {
+        "--all "
+    } else {
+        ""
+    };
+    let command = format!(
+        "cargo fmt {all_flag}--check ({total} packages in {} parallel chunks)",
+        step.fmt_chunks.len()
+    );
+    let started = Instant::now();
+    let results: Vec<(bool, String)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = step
+            .fmt_chunks
+            .iter()
+            .map(|chunk| {
+                scope.spawn(move || {
+                    let args = format_args(Some(chunk));
+                    match Command::new("cargo")
+                        .args(&args)
+                        .current_dir(cwd)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .output()
+                    {
+                        Ok(out) => (
+                            out.status.success(),
+                            format!(
+                                "{}{}",
+                                String::from_utf8_lossy(&out.stdout),
+                                String::from_utf8_lossy(&out.stderr)
+                            ),
+                        ),
+                        Err(e) => (false, format!("cargo does not start: {e}")),
+                    }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| (false, "cargo fmt worker panicked".to_owned()))
+            })
+            .collect()
+    });
+    let ok = results.iter().all(|(passed, _)| *passed);
+    let combined: String = results
+        .iter()
+        .filter(|(passed, _)| !*passed)
+        .map(|(_, text)| text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let lines: Vec<&str> = combined.lines().collect();
+    let tail = lines[lines.len().saturating_sub(25)..].join("\n");
+    Gate {
+        name: step.name.to_owned(),
+        command,
+        seconds: started.elapsed().as_secs_f64(),
+        ok,
+        tail,
+    }
+}
+
 fn run_step(work: &Path, step: &Step) -> Gate {
+    if use_parallel_fmt(step, serial_mode()) {
+        return run_parallel_fmt(work, step);
+    }
     let mut cmd = Command::new("cargo");
     let directory = step.directory.as_ref().map(|dir| work.join(dir));
     cmd.args(&step.args)
@@ -1731,5 +1849,99 @@ mod tests {
         assert_eq!(p2_calls, 1);
         assert_eq!(first, None);
         assert!(!outcome.gates_ok());
+    }
+
+    #[test]
+    fn fmt_chunks_splits_over_two_packages_up_to_cap() {
+        let pkgs = |n: usize| (0..n).map(|i| format!("pkg-{i}")).collect::<Vec<_>>();
+        assert!(fmt_chunks(&pkgs(0), FMT_PARALLEL_CAP).is_empty());
+        assert!(fmt_chunks(&pkgs(1), FMT_PARALLEL_CAP).is_empty());
+        assert!(fmt_chunks(&pkgs(2), FMT_PARALLEL_CAP).is_empty());
+
+        let three = fmt_chunks(&pkgs(3), FMT_PARALLEL_CAP);
+        assert_eq!(three.len(), 3);
+        assert_eq!(three, vec![vec!["pkg-0"], vec!["pkg-1"], vec!["pkg-2"]]);
+
+        let fifty_nine = pkgs(59);
+        let chunks = fmt_chunks(&fifty_nine, FMT_PARALLEL_CAP);
+        assert_eq!(chunks.len(), FMT_PARALLEL_CAP);
+        let sizes: Vec<usize> = chunks.iter().map(Vec::len).collect();
+        assert_eq!(sizes, vec![8, 8, 8, 7, 7, 7, 7, 7]);
+        let mut flat: Vec<String> = chunks.into_iter().flatten().collect();
+        flat.sort();
+        let mut expected = fifty_nine;
+        expected.sort();
+        assert_eq!(flat, expected);
+    }
+
+    #[test]
+    fn parallel_fmt_checks_multi_package_workspace_and_catches_unformatted_member() {
+        let root = std::env::temp_dir().join(format!("susi-tools-par-fmt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"a\", \"b\", \"c\", \"d\"]\n",
+        )
+        .unwrap();
+        let good = "pub fn value() -> u32 {\n    1\n}\n";
+        let bad = "pub fn value()->u32{1}\n";
+        for name in ["a", "b", "c", "d"] {
+            let dir = root.join(name);
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::write(
+                dir.join("Cargo.toml"),
+                format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+            )
+            .unwrap();
+            std::fs::write(dir.join("src/lib.rs"), good).unwrap();
+        }
+        let pkgs: Vec<String> = ["a", "b", "c", "d"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let mut fmt = step("format", &["fmt", "--all", "--check"], None, false);
+        assert!(!use_parallel_fmt(&fmt, false));
+        fmt.fmt_chunks = fmt_chunks(&pkgs, FMT_PARALLEL_CAP);
+        assert_eq!(fmt.fmt_chunks.len(), 4);
+        assert!(use_parallel_fmt(&fmt, false));
+        assert!(!use_parallel_fmt(&fmt, true));
+
+        let clean = run_parallel_fmt(&root, &fmt);
+        assert!(clean.ok, "{}", clean.tail);
+        assert!(
+            clean.command.contains("4 packages in 4 parallel chunks"),
+            "{}",
+            clean.command
+        );
+
+        std::fs::write(root.join("c/src/lib.rs"), bad).unwrap();
+        let dirty = run_parallel_fmt(&root, &fmt);
+        assert!(!dirty.ok, "unformatted member c passed parallel fmt");
+        assert!(
+            dirty.tail.replace('\\', "/").contains("c/src/lib.rs"),
+            "{}",
+            dirty.tail
+        );
+
+        // Workspace `.rustfmt.toml` is respected by every parallel chunk.
+        std::fs::write(root.join("c/src/lib.rs"), good).unwrap();
+        std::fs::write(root.join(".rustfmt.toml"), "max_width = 30\n").unwrap();
+        std::fs::write(
+            root.join("b/src/lib.rs"),
+            "pub fn wide(alpha: u32, beta: u32) -> u32 {\n    alpha + beta\n}\n",
+        )
+        .unwrap();
+        let cfg_dirty = run_parallel_fmt(&root, &fmt);
+        assert!(
+            !cfg_dirty.ok,
+            "parallel fmt ignored workspace .rustfmt.toml"
+        );
+        assert!(
+            cfg_dirty.tail.replace('\\', "/").contains("b/src/lib.rs"),
+            "{}",
+            cfg_dirty.tail
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

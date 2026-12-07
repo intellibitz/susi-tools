@@ -220,10 +220,6 @@ pub fn fresh(repo: &Repo, remote: &str) -> Result<(), Stop> {
     if allowed("SUSI_ALLOW_STALE") {
         return Ok(());
     }
-    let limit = repo
-        .try_read(&["config", "--get", "susi.maxBehind"])
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_MAX_BEHIND);
     let Ok(snapshot) = crate::tasks::fetch_main(repo, remote) else {
         return Ok(());
     };
@@ -232,6 +228,13 @@ pub fn fresh(repo: &Repo, remote: &str) -> Result<(), Stop> {
         .try_read(&["rev-list", "--count", &range])
         .and_then(|n| n.trim().parse::<u64>().ok())
         .unwrap_or(0);
+    if behind == 0 {
+        return Ok(());
+    }
+    let limit = repo
+        .try_read(&["config", "--get", "susi.maxBehind"])
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_MAX_BEHIND);
     if behind > limit {
         return Err(Stop::Refused(format!(
             "❌ this checkout is {behind} commits behind {remote}'s main (a commit is refused beyond {limit}): work built on a stale main tests what is no longer there.\n   Catch up first: git merge {snapshot}   (or, on a clean checkout: susi-tools workflow check)"

@@ -97,7 +97,11 @@ impl State {
     /// since then refuses the push instead of being overwritten.
     pub fn read(repo: &Repo, remote: &str) -> Result<State, String> {
         fetch(repo, remote)?;
-        let refs = repo.refs("refs/susi-tools/remote/")?;
+        let refs = repo.refs_under(&[
+            "refs/susi-tools/remote/claims/",
+            "refs/susi-tools/remote/claim-agents/",
+            "refs/susi-tools/remote/claim-generation/",
+        ])?;
         let wanted: Vec<(String, String)> = refs
             .iter()
             .filter(|(name, _)| {

@@ -195,7 +195,19 @@ impl Repo {
 
     /// `(refname, object id)` for every ref under `prefix`.
     pub fn refs(&self, prefix: &str) -> Result<Vec<(String, String)>, String> {
-        let text = self.read(&["for-each-ref", "--format=%(refname) %(objectname)", prefix])?;
+        self.refs_under(&[prefix])
+    }
+
+    /// `(refname, object id)` for every ref under any of `prefixes`.
+    pub fn refs_under(&self, prefixes: &[&str]) -> Result<Vec<(String, String)>, String> {
+        if prefixes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut args = Vec::with_capacity(2 + prefixes.len());
+        args.push("for-each-ref");
+        args.push("--format=%(refname) %(objectname)");
+        args.extend_from_slice(prefixes);
+        let text = self.read(&args)?;
         Ok(pairs(&text))
     }
 
