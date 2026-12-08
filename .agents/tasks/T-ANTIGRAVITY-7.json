@@ -1,0 +1,27 @@
+{
+  "id": "T-ANTIGRAVITY-7",
+  "title": "M5: lander queue feedback and multi-OS agent ergonomics",
+  "goal": "",
+  "vision": "V-53",
+  "size": "s",
+  "deps": [],
+  "scope": [
+    "src/ship.rs",
+    "src/check.rs",
+    "src/agent.rs",
+    "src/main.rs"
+  ],
+  "read": [],
+  "accept": {
+    "cmd": [
+      "cargo",
+      "nextest",
+      "run",
+      "--workspace",
+      "--offline",
+      "--locked"
+    ]
+  },
+  "created_by": "ANTIGRAVITY",
+  "created_unix": 1796723497
+}
