@@ -9,6 +9,8 @@
 //! lands it").
 
 use crate::git::Repo;
+use std::path::Path;
+use std::process::{Command, Stdio};
 
 pub enum Shipped {
     Nothing(String),
@@ -23,7 +25,24 @@ pub enum Shipped {
         to: String,
         agent_ref: String,
         tasks: Vec<String>,
+        commits: u64,
+        wake: Option<String>,
     },
+}
+
+/// Status of an agent's `refs/agents/<agent>` queue on `remote` relative to `main_ref`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueuedStatus {
+    /// No ref on `remote`, or already on `main_ref`.
+    None,
+    /// `refs/agents/<agent>` is ahead of `main_ref`, waiting for a host to gate and land.
+    Queued {
+        agent_ref: String,
+        tip: String,
+        commits: Option<u64>,
+    },
+    /// `refs/agents/<agent>` diverged from `main_ref` (needs merge and re-ship).
+    Behind { agent_ref: String, tip: String },
 }
 
 /// Whether this clone ships for landing (`git config susi.land host`).
@@ -32,17 +51,107 @@ pub fn landing_mode(repo: &Repo) -> bool {
         .is_some_and(|v| v.trim() == "host")
 }
 
+/// Optional wake command configured via `git config susi.landWake`.
+pub fn land_wake_command(repo: &Repo) -> Option<String> {
+    repo.try_read(&["config", "--get", "susi.landWake"])
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+/// Spawn `git config susi.landWake` detached (stdin/stdout/stderr null, non-blocking) so cloud
+/// ships can wake an idle lander without slowing down `ship` or gates.
+pub fn spawn_land_wake(repo: &Repo) -> Option<String> {
+    let raw = land_wake_command(repo)?;
+    let (program, args) = if Path::new(&raw).is_file() {
+        (raw.clone(), Vec::new())
+    } else {
+        match crate::tasks::words(&raw) {
+            Ok(parts) if !parts.is_empty() => (parts[0].clone(), parts[1..].to_vec()),
+            Ok(_) => return None,
+            Err(why) => {
+                eprintln!("susi-tools: invalid susi.landWake `{raw}` ({why}); lander wake skipped");
+                return None;
+            }
+        }
+    };
+    let dir = repo.work_tree().unwrap_or_else(|_| repo.git_dir());
+    match Command::new(&program)
+        .args(&args)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => {
+            drop(child);
+            Some(raw)
+        }
+        Err(why) => {
+            eprintln!("susi-tools: lander wake `{raw}` did not start ({why}); work stays queued");
+            None
+        }
+    }
+}
+
+/// Inspect `remote`'s `refs/agents/<agent>` against `main_ref` without modifying branches or
+/// `refs/remotes/*`.
+pub fn queued_status(
+    repo: &Repo,
+    remote: &str,
+    agent: &str,
+    main_ref: &str,
+) -> Result<QueuedStatus, String> {
+    let agent_ref = agent_ref(agent)?;
+    let refs = repo.remote_refs(remote, &[&agent_ref])?;
+    let Some((_, tip)) = refs.into_iter().find(|(name, _)| name == &agent_ref) else {
+        return Ok(QueuedStatus::None);
+    };
+    let main_oid = repo.read(&["rev-parse", main_ref])?.trim().to_owned();
+    if tip == main_oid {
+        return Ok(QueuedStatus::None);
+    }
+    let has_commit = |oid: &str| {
+        repo.try_read(&["cat-file", "-e", &format!("{oid}^{{commit}}")])
+            .is_some()
+    };
+    if !has_commit(&tip) {
+        let name = agent_ref.strip_prefix("refs/agents/").unwrap_or(&agent_ref);
+        let spec = format!("+{agent_ref}:refs/susi-tools/remote/agents/{name}");
+        let _ = repo.fetch_once(&["--no-tags", "--refmap=", remote, &spec]);
+    }
+    if !has_commit(&tip) {
+        return Ok(QueuedStatus::Queued {
+            agent_ref,
+            tip,
+            commits: None,
+        });
+    }
+    if repo
+        .try_read(&["merge-base", "--is-ancestor", &tip, &main_oid])
+        .is_some()
+    {
+        return Ok(QueuedStatus::None);
+    }
+    if repo
+        .try_read(&["merge-base", "--is-ancestor", &main_oid, &tip])
+        .is_some()
+    {
+        let commits = repo
+            .try_read(&["rev-list", "--count", &format!("{main_oid}..{tip}")])
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        return Ok(QueuedStatus::Queued {
+            agent_ref,
+            tip,
+            commits,
+        });
+    }
+    Ok(QueuedStatus::Behind { agent_ref, tip })
+}
+
 /// The ref an agent's work waits in for landing: `refs/agents/<agent>`, one segment.
 pub fn agent_ref(agent: &str) -> Result<String, String> {
-    let name: String = agent
-        .trim()
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        .collect();
-    if name.is_empty() || name.starts_with('.') {
-        return Err(format!("`{agent}` names no agent ref"));
-    }
+    let name = crate::agent::normalize(agent)?;
     Ok(format!("refs/agents/{name}"))
 }
 
@@ -74,12 +183,19 @@ pub fn ship(repo: &Repo, remote: &str, agent: &str) -> Result<Shipped, String> {
     let tasks = trailers(repo, &format!("{tip}..{head}"))?;
     if landing_mode(repo) {
         let agent_ref = agent_ref(agent)?;
+        let commits = repo
+            .try_read(&["rev-list", "--count", &format!("{tip}..{head}")])
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(1);
         repo.read(&["push", "--quiet", remote, &format!("{head}:{agent_ref}")])?;
+        let wake = spawn_land_wake(repo);
         return Ok(Shipped::ForLanding {
             main: tip,
             to: head,
             agent_ref,
             tasks,
+            commits,
+            wake,
         });
     }
     require_gates_receipt(repo, &tip, &head)?;
@@ -149,4 +265,207 @@ pub fn trailers(repo: &Repo, range: &str) -> Result<Vec<String>, String> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    pub(crate) struct TempRepos {
+        pub(crate) root: PathBuf,
+    }
+
+    impl TempRepos {
+        pub(crate) fn new(tag: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("susi-ship-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            Self { root }
+        }
+
+        pub(crate) fn git(&self, dir: &Path, args: &[&str]) -> String {
+            let out = Command::new(crate::git_program::path())
+                .current_dir(dir)
+                .args([
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        }
+
+        pub(crate) fn setup(&self) -> (Repo, Repo) {
+            let bare_dir = self.root.join("origin.git");
+            let work_dir = self.root.join("work");
+            self.git(
+                &self.root,
+                &["init", "-q", "--bare", "-b", "main", "origin.git"],
+            );
+            self.git(&self.root, &["init", "-q", "-b", "main", "work"]);
+            self.git(
+                &work_dir,
+                &["remote", "add", "origin", bare_dir.to_str().unwrap()],
+            );
+            std::fs::write(work_dir.join("README.md"), "base\n").unwrap();
+            self.git(&work_dir, &["add", "README.md"]);
+            self.git(&work_dir, &["commit", "-q", "-m", "init"]);
+            self.git(&work_dir, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+            (
+                Repo::open(&bare_dir).unwrap(),
+                Repo::open(&work_dir).unwrap(),
+            )
+        }
+    }
+
+    impl Drop for TempRepos {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn agent_ref_normalizes_supported_agent_names() {
+        assert_eq!(agent_ref("Antigravity").unwrap(), "refs/agents/antigravity");
+        assert_eq!(agent_ref("agy").unwrap(), "refs/agents/antigravity");
+        assert_eq!(agent_ref("Cursor").unwrap(), "refs/agents/cursor");
+        assert_eq!(agent_ref("Grok").unwrap(), "refs/agents/grok");
+        assert_eq!(agent_ref("Gemini").unwrap(), "refs/agents/gemini");
+        assert_eq!(agent_ref("Claude").unwrap(), "refs/agents/claude");
+        assert_eq!(agent_ref("Codex").unwrap(), "refs/agents/codex");
+        assert_eq!(
+            agent_ref("cloud-antigravity-f9dc8tma").unwrap(),
+            "refs/agents/cloud-antigravity-f9dc8tma"
+        );
+        assert!(agent_ref("lead").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn for_landing_tracks_queued_status_and_spawns_land_wake_detached() {
+        let fx = TempRepos::new("wake");
+        let (bare, work) = fx.setup();
+        let work_dir = work.work_tree().unwrap();
+
+        let marker = fx.root.join("wake.ran");
+        let script = fx.root.join("wake.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf 'woken\\n' > \"{}\"\nsleep 2\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        fx.git(work_dir, &["config", "susi.land", "host"]);
+        fx.git(
+            work_dir,
+            &["config", "susi.landWake", script.to_str().unwrap()],
+        );
+        std::fs::write(work_dir.join("work.txt"), "queued\n").unwrap();
+        fx.git(work_dir, &["add", "work.txt"]);
+        fx.git(work_dir, &["commit", "-q", "-m", "feat: queued work"]);
+
+        let main_ref = crate::tasks::fetch_main(&work, "origin").unwrap();
+        assert_eq!(
+            queued_status(&work, "origin", "cloud-antigravity-1", &main_ref).unwrap(),
+            QueuedStatus::None
+        );
+
+        let started = Instant::now();
+        let shipped = ship(&work, "origin", "cloud-antigravity-1").unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "ship blocked on susi.landWake for {elapsed:?}"
+        );
+
+        let expected_tip = fx.git(work_dir, &["rev-parse", "HEAD"]);
+        match shipped {
+            Shipped::ForLanding {
+                agent_ref,
+                to,
+                commits,
+                wake,
+                ..
+            } => {
+                assert_eq!(agent_ref, "refs/agents/cloud-antigravity-1");
+                assert_eq!(to, expected_tip);
+                assert_eq!(commits, 1);
+                assert_eq!(wake.as_deref(), script.to_str());
+            }
+            _ => panic!("expected ForLanding"),
+        }
+
+        // Detached script must create the marker promptly without blocking `ship`.
+        let mut seen = false;
+        for _ in 0..40 {
+            if marker.is_file() {
+                seen = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(seen, "detached susi.landWake script did not run");
+
+        assert_eq!(
+            queued_status(&work, "origin", "cloud-antigravity-1", &main_ref).unwrap(),
+            QueuedStatus::Queued {
+                agent_ref: "refs/agents/cloud-antigravity-1".into(),
+                tip: expected_tip.clone(),
+                commits: Some(1),
+            }
+        );
+
+        // If main advances elsewhere (diverging from the queued ref), status reports Behind.
+        let other = fx.root.join("other");
+        fx.git(
+            &fx.root,
+            &[
+                "clone",
+                "-q",
+                bare.git_dir().to_str().unwrap(),
+                other.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(other.join("other.txt"), "main moved\n").unwrap();
+        fx.git(&other, &["add", "other.txt"]);
+        fx.git(&other, &["commit", "-q", "-m", "main moved"]);
+        fx.git(&other, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+
+        // Refresh `MAIN_SNAPSHOT` as `workflow_check` does.
+        work.read(&[
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--refmap=",
+            "origin",
+            &format!("+refs/heads/main:{main_ref}"),
+        ])
+        .unwrap();
+        assert_eq!(
+            queued_status(&work, "origin", "cloud-antigravity-1", &main_ref).unwrap(),
+            QueuedStatus::Behind {
+                agent_ref: "refs/agents/cloud-antigravity-1".into(),
+                tip: expected_tip,
+            }
+        );
+    }
 }

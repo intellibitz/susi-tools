@@ -55,6 +55,9 @@ Tasks
   susi-tools tasks finish <id>   close the task (its acceptance runs) and ship: one command
 Shipping
   susi-tools ship
+                                 push committed work to main, or to refs/agents/<name> when
+                                 `git config susi.land host` is set (spawning `susi.landWake`
+                                 detached if configured)
 Speed
   susi-tools speed [--cold] [--json]
                                  time everyday cargo, git and check operations against the 10s line
@@ -92,7 +95,8 @@ susi-tools-legacy (the Windows host); elsewhere it is unknown.
 Every command also takes:
   --repo <path>    the checkout or worktree (default: the current directory); its origin
                    holds main and the claims
-  --agent <name>   who you are (default: $SUSI_AGENT, else git config susi.agent)
+  --agent <name>   who you are (claude, codex, antigravity, cursor, grok, gemini, or
+                   cloud-*; default: $SUSI_AGENT, else git config susi.agent)
 
 What each writes: board post creates one numbered item; claim and release change your claim
 refs in one atomic push (claiming a task you hold again renews it); start commits the new
@@ -118,6 +122,7 @@ fn main() -> ExitCode {
     }
 }
 
+#[derive(Debug)]
 enum Failure {
     Usage(String),
     Run(String),
@@ -721,12 +726,17 @@ fn run(args: &[String]) -> Result<(), Failure> {
                     to,
                     agent_ref,
                     tasks: shipped,
+                    commits,
+                    wake,
                 } => {
                     println!(
-                        "shipped {} to {remote}'s {agent_ref} for a company host to gate and land (main is {})",
+                        "shipped {} to {remote}'s {agent_ref} ({commits} commit(s) queued ahead of main {}) for a company host to gate and land",
                         &to[..12],
                         &main[..12]
                     );
+                    if let Some(cmd) = wake {
+                        println!("triggered lander wake ({cmd}) in the background");
+                    }
                     let title = format!("Land {} from {agent_ref}", &to[..12]);
                     let mut body = format!("mode=for_landing source={to} main={main}");
                     if !shipped.is_empty() {
@@ -954,7 +964,9 @@ fn run(args: &[String]) -> Result<(), Failure> {
             hooks::Stop::Refused(m) => Failure::Run(m),
         }),
         ["workflow", "root", "init", ..] => {
-            hooks::root_init_cli(&words[3..]).map_err(|stop| match stop {
+            let normalized = normalize_root_init_args(&words[3..])?;
+            let refs: Vec<&str> = normalized.iter().map(String::as_str).collect();
+            hooks::root_init_cli(&refs).map_err(|stop| match stop {
                 hooks::Stop::Usage(m) => Failure::Usage(m),
                 hooks::Stop::Refused(m) => Failure::Run(m),
             })
@@ -1020,6 +1032,52 @@ fn task_subject(id: &str, title: &str) -> String {
     } else {
         format!("{head}, {kept}")
     }
+}
+
+fn normalize_root_init_args(args: &[&str]) -> Result<Vec<String>, Failure> {
+    let mut out = Vec::with_capacity(args.len() + 2);
+    let mut seen_agent = false;
+    let mut positional_count = 0usize;
+    let mut resolved_agent: Option<String> = None;
+    let mut it = args.iter();
+    while let Some(&arg) = it.next() {
+        if arg == "--agent" {
+            out.push(arg.to_owned());
+            if let Some(&val) = it.next() {
+                seen_agent = true;
+                if val.trim().is_empty() {
+                    out.push(val.to_owned());
+                } else {
+                    let norm = agent::normalize(val).map_err(Failure::Run)?;
+                    resolved_agent = Some(norm.clone());
+                    out.push(norm);
+                }
+            }
+        } else {
+            if !arg.starts_with('-') {
+                positional_count += 1;
+            }
+            out.push(arg.to_owned());
+        }
+    }
+    if !seen_agent {
+        if let Ok(env_agent) = std::env::var("SUSI_AGENT") {
+            if !env_agent.trim().is_empty() {
+                let norm = agent::normalize(&env_agent).map_err(Failure::Run)?;
+                resolved_agent = Some(norm.clone());
+                out.push("--agent".to_owned());
+                out.push(norm);
+            }
+        }
+    }
+    if positional_count == 0 && hooks::user_home().is_none() {
+        if let Some(a) = &resolved_agent {
+            if let Ok(dir) = agent::default_root(a) {
+                out.push(dir.display().to_string());
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn find_on_path(name: &str) -> Option<PathBuf> {
@@ -1161,5 +1219,22 @@ mod tests {
             ),
             "chore(tasks): add T-CLAUDE-60"
         );
+    }
+
+    #[test]
+    fn root_init_normalizes_multi_agent_flags_and_rejects_roles() {
+        assert_eq!(
+            super::normalize_root_init_args(&["--agent", "Antigravity", "/tmp/r"]).unwrap(),
+            vec!["--agent", "antigravity", "/tmp/r"]
+        );
+        assert_eq!(
+            super::normalize_root_init_args(&["--agent", "agy", "/tmp/r"]).unwrap(),
+            vec!["--agent", "antigravity", "/tmp/r"]
+        );
+        assert_eq!(
+            super::normalize_root_init_args(&["--agent", "CLOUD-Gemini-1", "/tmp/r"]).unwrap(),
+            vec!["--agent", "cloud-gemini-1", "/tmp/r"]
+        );
+        assert!(super::normalize_root_init_args(&["--agent", "lead", "/tmp/r"]).is_err());
     }
 }

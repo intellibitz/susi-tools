@@ -140,6 +140,7 @@ fn show_for_you(
     last: u64,
     agent: &str,
     own: Option<u64>,
+    out: &mut dyn std::io::Write,
 ) -> Result<(), String> {
     let key = shown_key(agent);
     let shown = repo
@@ -160,9 +161,9 @@ fn show_for_you(
     });
     let new = for_you(items, agent, cutoff, own);
     if !new.is_empty() {
-        println!("for you since your last item:");
+        let _ = writeln!(out, "for you since your last item:");
         for item in new {
-            println!("{}", board::line(item));
+            let _ = writeln!(out, "{}", board::line(item));
         }
     }
     if last > cutoff {
@@ -186,25 +187,47 @@ pub fn print_for_you_since_last(repo: &Repo, remote: &str, agent: &str) -> Resul
         .rev()
         .find(|item| by_agent(item, &me, &token) && item.body.text("kind") == "landed")
         .map(|item| item.n);
-    show_for_you(repo, &items, last, agent, landed)
+    show_for_you(repo, &items, last, agent, landed, &mut std::io::stdout())
 }
 
 pub fn board_check(repo: &Repo, remote: &str, agent: &str) -> Result<(), String> {
+    board_check_to(repo, remote, agent, &mut std::io::stdout())
+}
+
+fn board_check_to(
+    repo: &Repo,
+    remote: &str,
+    agent: &str,
+    out: &mut dyn std::io::Write,
+) -> Result<(), String> {
     let (items, last) = recent_items(repo, remote, LOOK_BACK)?;
-    println!("board on `{remote}`: last item is {last}; you are `{agent}`");
+    let _ = writeln!(
+        out,
+        "board on `{remote}`: last item is {last}; you are `{agent}`"
+    );
     let waiting = addressed(&items, agent);
     if waiting.is_empty() {
-        println!("nothing is waiting for your answer");
+        let _ = writeln!(out, "nothing is waiting for your answer");
     } else {
-        println!("waiting for your answer:");
+        let _ = writeln!(out, "waiting for your answer:");
         for item in waiting {
-            println!("{}", board::line(item));
+            let _ = writeln!(out, "{}", board::line(item));
         }
     }
-    show_for_you(repo, &items, last, agent, None)
+    show_for_you(repo, &items, last, agent, None, out)
 }
 
 pub fn workflow_check(repo: &Repo, remote: &str, board: &Repo, agent: &str) -> Result<(), String> {
+    workflow_check_to(repo, remote, board, agent, &mut std::io::stdout())
+}
+
+fn workflow_check_to(
+    repo: &Repo,
+    remote: &str,
+    board: &Repo,
+    agent: &str,
+    out: &mut dyn std::io::Write,
+) -> Result<(), String> {
     let main = crate::tasks::fetch_main(repo, remote)?;
     let ids = repo.read(&["rev-parse", "HEAD", &main])?;
     let mut ids = ids.lines().map(str::trim);
@@ -232,7 +255,7 @@ pub fn workflow_check(repo: &Repo, remote: &str, board: &Repo, agent: &str) -> R
         (ahead, behind)
     };
     if behind == 0 {
-        println!("up to date with {remote}'s main ({})", &tip[..12]);
+        let _ = writeln!(out, "up to date with {remote}'s main ({})", &tip[..12]);
     } else {
         let dirty = !repo
             .read(&["status", "--porcelain", "--untracked-files=no"])?
@@ -240,33 +263,153 @@ pub fn workflow_check(repo: &Repo, remote: &str, board: &Repo, agent: &str) -> R
             .is_empty();
         if ahead == 0 && !dirty {
             repo.read(&["merge", "--ff-only", "--quiet", &main])?;
-            println!(
+            let _ = writeln!(
+                out,
                 "fast-forwarded {behind} commit(s) to {remote}'s main ({})",
                 &tip[..12]
             );
         } else if dirty {
-            println!(
+            let _ = writeln!(
+                out,
                 "{behind} commit(s) behind {remote}'s main; not merged: you have uncommitted changes"
             );
         } else {
-            println!("{behind} commit(s) behind and {ahead} ahead of {remote}'s main: merge it (`git merge {main}`)");
+            let _ = writeln!(
+                out,
+                "{behind} commit(s) behind and {ahead} ahead of {remote}'s main: merge it (`git merge {main}`)"
+            );
         }
     }
-    if ahead > 0 {
-        println!("{ahead} commit(s) of yours are not on main yet: ship them (`susi-tools ship`)");
+    // Read-only queue visibility when `susi.land = host`: never invokes `susi.landWake`.
+    let queued = if crate::ship::landing_mode(repo) {
+        crate::ship::queued_status(repo, remote, agent, &main)?
+    } else {
+        crate::ship::QueuedStatus::None
+    };
+    match &queued {
+        crate::ship::QueuedStatus::Queued {
+            agent_ref,
+            tip: queued_tip,
+            commits,
+        } => {
+            let short = &queued_tip[..queued_tip.len().min(12)];
+            if ahead > 0 && head == *queued_tip {
+                let _ = writeln!(
+                    out,
+                    "{ahead} commit(s) of yours are queued on {remote}'s {agent_ref} ({short}) awaiting landing"
+                );
+            } else {
+                if ahead > 0 {
+                    let _ = writeln!(
+                        out,
+                        "{ahead} commit(s) of yours are not on main yet: ship them (`susi-tools ship`)"
+                    );
+                }
+                match commits {
+                    Some(n) => {
+                        let _ = writeln!(
+                            out,
+                            "queued for landing: {remote}'s {agent_ref} ({short}) is {n} commit(s) ahead of main"
+                        );
+                    }
+                    None => {
+                        let _ = writeln!(
+                            out,
+                            "queued for landing: {remote}'s {agent_ref} ({short}) is awaiting landing"
+                        );
+                    }
+                }
+            }
+        }
+        crate::ship::QueuedStatus::Behind {
+            agent_ref,
+            tip: queued_tip,
+        } => {
+            if ahead > 0 {
+                let _ = writeln!(
+                    out,
+                    "{ahead} commit(s) of yours are not on main yet: ship them (`susi-tools ship`)"
+                );
+            }
+            let short = &queued_tip[..queued_tip.len().min(12)];
+            let _ = writeln!(
+                out,
+                "queued {remote}'s {agent_ref} ({short}) is behind {remote}'s main: merge {main} and ship again"
+            );
+        }
+        crate::ship::QueuedStatus::None => {
+            if ahead > 0 {
+                let _ = writeln!(
+                    out,
+                    "{ahead} commit(s) of yours are not on main yet: ship them (`susi-tools ship`)"
+                );
+            }
+        }
     }
-    board_check(board, "origin", agent)?;
+    board_check_to(board, "origin", agent, out)?;
     let state = crate::claims::State::read(repo, remote)?;
     let token = crate::agent::token(agent)?;
     let now = crate::time::now_unix();
     match state.of_agent(&token) {
-        Some((_, _, c)) if c.live(now) => println!(
-            "you hold {} until unix {} (scopes: {})",
-            c.task,
-            c.lease_until_unix,
-            c.scopes.join(", ")
-        ),
-        _ => println!("you hold no live claim"),
+        Some((_, _, c)) if c.live(now) => {
+            let _ = writeln!(
+                out,
+                "you hold {} until unix {} (scopes: {})",
+                c.task,
+                c.lease_until_unix,
+                c.scopes.join(", ")
+            );
+        }
+        _ => {
+            let _ = writeln!(out, "you hold no live claim");
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workflow_check_surfaces_queued_agent_ref_without_running_land_wake() {
+        let fx = crate::ship::tests::TempRepos::new("check");
+        let (_, repo) = fx.setup();
+        let work = repo.work_tree().unwrap();
+        std::fs::write(work.join(".susi-repo-role"), "private-commercial\n").unwrap();
+
+        let marker = fx.root.join("must-not-run");
+        let wake = fx.root.join("wake.sh");
+        std::fs::write(
+            &wake,
+            format!("#!/bin/sh\ntouch \"{}\"\n", marker.display()),
+        )
+        .unwrap();
+        fx.git(work, &["config", "susi.land", "host"]);
+        fx.git(
+            work,
+            &["config", "susi.landWake", &format!("sh {}", wake.display())],
+        );
+
+        std::fs::write(work.join("queued.txt"), "queued\n").unwrap();
+        fx.git(work, &["add", "queued.txt"]);
+        fx.git(work, &["commit", "-q", "-m", "queued"]);
+        fx.git(
+            work,
+            &["push", "-q", "origin", "HEAD:refs/agents/cloud-gemini-1"],
+        );
+
+        let mut out = Vec::new();
+        workflow_check_to(&repo, "origin", &repo, "cloud-gemini-1", &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("queued on origin's refs/agents/cloud-gemini-1")
+                && text.contains("awaiting landing"),
+            "{text}"
+        );
+        assert!(
+            !marker.exists(),
+            "workflow check must never invoke susi.landWake"
+        );
+    }
 }
