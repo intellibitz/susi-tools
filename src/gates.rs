@@ -443,8 +443,6 @@ fn group_steps_by_target(steps: Vec<Step>) -> Vec<Vec<Step>> {
     lanes
 }
 
-use crate::cargo_program::should_bypass_sccache;
-
 fn parallel_build_jobs(cores: usize, cargo_lanes: usize) -> Option<usize> {
     if cfg!(windows) && cargo_lanes >= 2 {
         Some((cores / cargo_lanes).max(1))
@@ -1163,16 +1161,8 @@ fn run_step(work: &Path, step: &Step, build_jobs: Option<usize>) -> Gate {
         if let Some(jobs) = build_jobs {
             cmd.env("CARGO_BUILD_JOBS", jobs.to_string());
         }
-        if should_bypass_sccache(
-            std::env::var_os("RUSTC_WRAPPER").as_deref(),
-            std::env::var_os("CARGO_BUILD_RUSTC_WRAPPER").as_deref(),
-            std::env::var_os("SUSI_GATES_SCCACHE").as_deref(),
-        ) {
-            cmd.env_remove("RUSTC_WRAPPER");
-            cmd.env("CARGO_BUILD_RUSTC_WRAPPER", "");
-        } else {
-            crate::cargo_program::prepend_sccache_basedir(&mut cmd, cwd);
-        }
+        let args_refs: Vec<&str> = step.args.iter().map(String::as_str).collect();
+        crate::cargo_program::configure_sccache(&mut cmd, cwd, &args_refs);
     }
     let nextest = step.args.first().map(String::as_str) == Some("nextest");
     let threads = if nextest {
@@ -1998,6 +1988,8 @@ mod tests {
 
     #[test]
     fn sccache_bypass_and_parallel_build_jobs_honor_overrides() {
+        use crate::cargo_program::should_bypass_sccache;
+
         assert_eq!(parallel_build_jobs(28, 1), None);
         if cfg!(windows) {
             assert_eq!(parallel_build_jobs(28, 2), Some(14));

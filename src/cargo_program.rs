@@ -62,17 +62,45 @@ pub(crate) fn should_bypass_sccache(
     cargo_build_wrapper: Option<&OsStr>,
     gates_sccache: Option<&OsStr>,
 ) -> bool {
-    if gates_sccache.is_some_and(|v| v == "1") || cargo_build_wrapper.is_some() {
+    if gates_sccache.is_some_and(|v| v == "1") || cargo_build_wrapper.is_some_and(|v| !v.is_empty())
+    {
         return false;
     }
     match rustc_wrapper {
         None => true,
         Some(v) if v.is_empty() => true,
-        Some(v) => Path::new(v)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .is_some_and(|stem| stem.eq_ignore_ascii_case("sccache")),
+        Some(v) => is_sccache_binary(v),
     }
+}
+
+fn is_sccache_binary(path: &OsStr) -> bool {
+    Path::new(path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("sccache"))
+}
+
+fn active_sccache_binary(
+    rustc_wrapper: Option<&OsStr>,
+    cargo_build_wrapper: Option<&OsStr>,
+    sccache_exe: Option<&OsStr>,
+    allow_exe_fallback: bool,
+) -> Option<PathBuf> {
+    let explicit = cargo_build_wrapper
+        .filter(|v| !v.is_empty())
+        .or_else(|| rustc_wrapper.filter(|v| !v.is_empty()));
+    if let Some(wrapper) = explicit {
+        return is_sccache_binary(wrapper).then(|| PathBuf::from(wrapper));
+    }
+    if allow_exe_fallback {
+        if let Some(exe) = sccache_exe.filter(|v| !v.is_empty()) {
+            let path = PathBuf::from(exe);
+            if is_sccache_binary(exe) && path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    None
 }
 
 pub(crate) fn args_use_release_profile(args: &[&str]) -> bool {
@@ -92,18 +120,79 @@ fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
     path
 }
 
-pub(crate) fn join_sccache_basedirs(work: &Path, existing: Option<&OsStr>) -> Option<OsString> {
-    let base =
-        strip_windows_verbatim(std::fs::canonicalize(work).unwrap_or_else(|_| work.to_path_buf()));
+fn plain_canonical_path(path: &Path) -> PathBuf {
+    strip_windows_verbatim(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
+fn normalize_basedir_key(path: &Path) -> String {
+    let plain = plain_canonical_path(path);
+    let mut s = plain.to_string_lossy().replace('\\', "/");
+    while s.len() > 1 && s.ends_with('/') {
+        s.pop();
+    }
+    if cfg!(windows) {
+        s.make_ascii_lowercase();
+    }
+    s
+}
+
+pub(crate) fn parse_sccache_basedirs(stats: &str) -> Vec<PathBuf> {
+    for line in stats.lines() {
+        let Some(rest) = line.trim_start().strip_prefix("Base directories") else {
+            continue;
+        };
+        let rest = rest.trim();
+        if rest.is_empty() || rest == "(none)" {
+            return Vec::new();
+        }
+        return rest
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty() && *part != "(none)")
+            .map(PathBuf::from)
+            .collect();
+    }
+    Vec::new()
+}
+
+pub(crate) fn sccache_basedirs_cover(basedirs: &[PathBuf], work: &Path) -> bool {
+    let target = normalize_basedir_key(work);
+    basedirs
+        .iter()
+        .any(|entry| normalize_basedir_key(entry) == target)
+}
+
+pub(crate) fn merge_sccache_basedirs(
+    work: &Path,
+    server_dirs: &[PathBuf],
+    existing: Option<&OsStr>,
+) -> Option<OsString> {
+    let base = plain_canonical_path(work);
     let mut dirs = vec![base.clone()];
+    let mut seen = vec![normalize_basedir_key(&base)];
+    let mut push_unique = |entry: PathBuf| {
+        if entry.as_os_str().is_empty() {
+            return;
+        }
+        let key = normalize_basedir_key(&entry);
+        if !seen.contains(&key) {
+            seen.push(key);
+            dirs.push(entry);
+        }
+    };
+    for entry in server_dirs {
+        push_unique(entry.clone());
+    }
     if let Some(existing) = existing.filter(|v| !v.is_empty()) {
         for entry in std::env::split_paths(existing) {
-            if !entry.as_os_str().is_empty() && !paths_equal(&entry, &base) {
-                dirs.push(entry);
-            }
+            push_unique(entry);
         }
     }
     std::env::join_paths(dirs).ok()
+}
+
+pub(crate) fn join_sccache_basedirs(work: &Path, existing: Option<&OsStr>) -> Option<OsString> {
+    merge_sccache_basedirs(work, &[], existing)
 }
 
 pub(crate) fn prepend_sccache_basedir(cmd: &mut Command, work: &Path) {
@@ -114,20 +203,93 @@ pub(crate) fn prepend_sccache_basedir(cmd: &mut Command, work: &Path) {
     }
 }
 
+/// Ensures the running `sccache` daemon (if used) was started with `work` in its
+/// `SCCACHE_BASEDIRS`, because `sccache` reads `SCCACHE_BASEDIRS` only at daemon startup.
+#[cfg(not(test))]
+fn ensure_sccache_server_basedirs(sccache: &Path, work: &Path, existing: Option<&OsStr>) {
+    static SERVER_SYNC: OnceLock<Mutex<()>> = OnceLock::new();
+    let _guard = SERVER_SYNC
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let mut stats_cmd = Command::new(sccache);
+    stats_cmd
+        .arg("--show-stats")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    without_window(&mut stats_cmd);
+    let (running, server_dirs) = match stats_cmd.output() {
+        Ok(out) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            (true, parse_sccache_basedirs(&text))
+        }
+        _ => (false, Vec::new()),
+    };
+    if running && sccache_basedirs_cover(&server_dirs, work) {
+        return;
+    }
+    let Some(merged) = merge_sccache_basedirs(work, &server_dirs, existing) else {
+        return;
+    };
+    if running {
+        let mut stop_cmd = Command::new(sccache);
+        stop_cmd
+            .arg("--stop-server")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        without_window(&mut stop_cmd);
+        let _ = stop_cmd.status();
+    }
+    let mut start_cmd = Command::new(sccache);
+    start_cmd
+        .arg("--start-server")
+        .env("SCCACHE_BASEDIRS", &merged)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    without_window(&mut start_cmd);
+    let _ = start_cmd.status();
+}
+
+#[cfg(test)]
+fn ensure_sccache_server_basedirs(_sccache: &Path, _work: &Path, _existing: Option<&OsStr>) {}
+
 /// Disables `sccache` wrapper overhead for incremental dev/test Cargo invocations unless
-/// explicitly forced, and ensures active `sccache` runs strip the exact checkout root `work` so
-/// builds in distinct worktrees hit the shared cache.
+/// explicitly forced, and ensures active `sccache` runs enable `SCCACHE_EXE` for release builds
+/// and cover `work` in the running `sccache` daemon's `SCCACHE_BASEDIRS` so cross-worktree builds
+/// hit the shared cache.
 pub(crate) fn configure_sccache(cmd: &mut Command, work: &Path, args: &[&str]) {
-    if !args_use_release_profile(args)
+    let rustc_wrapper = std::env::var_os("RUSTC_WRAPPER");
+    let cargo_build_wrapper = std::env::var_os("CARGO_BUILD_RUSTC_WRAPPER");
+    let gates_sccache = std::env::var_os("SUSI_GATES_SCCACHE");
+    let is_release = args_use_release_profile(args);
+    if !is_release
         && should_bypass_sccache(
-            std::env::var_os("RUSTC_WRAPPER").as_deref(),
-            std::env::var_os("CARGO_BUILD_RUSTC_WRAPPER").as_deref(),
-            std::env::var_os("SUSI_GATES_SCCACHE").as_deref(),
+            rustc_wrapper.as_deref(),
+            cargo_build_wrapper.as_deref(),
+            gates_sccache.as_deref(),
         )
     {
         cmd.env_remove("RUSTC_WRAPPER");
         cmd.env("CARGO_BUILD_RUSTC_WRAPPER", "");
     } else {
+        let sccache_exe = std::env::var_os("SCCACHE_EXE");
+        let existing_basedirs = std::env::var_os("SCCACHE_BASEDIRS");
+        if let Some(sccache) = active_sccache_binary(
+            rustc_wrapper.as_deref(),
+            cargo_build_wrapper.as_deref(),
+            sccache_exe.as_deref(),
+            is_release,
+        ) {
+            if rustc_wrapper.as_deref().is_none_or(OsStr::is_empty)
+                && cargo_build_wrapper.as_deref().is_none_or(OsStr::is_empty)
+            {
+                cmd.env("RUSTC_WRAPPER", &sccache);
+            }
+            ensure_sccache_server_basedirs(&sccache, work, existing_basedirs.as_deref());
+        }
         prepend_sccache_basedir(cmd, work);
     }
 }
@@ -392,5 +554,50 @@ mod tests {
         assert_eq!(std::env::split_paths(&deduped).count(), 2);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn should_bypass_sccache_ignores_empty_cargo_build_wrapper() {
+        assert!(should_bypass_sccache(
+            Some(OsStr::new("sccache.exe")),
+            Some(OsStr::new("")),
+            None,
+        ));
+        assert!(!should_bypass_sccache(
+            Some(OsStr::new("sccache.exe")),
+            Some(OsStr::new("sccache.exe")),
+            None,
+        ));
+        assert!(!should_bypass_sccache(
+            Some(OsStr::new("sccache.exe")),
+            None,
+            Some(OsStr::new("1")),
+        ));
+    }
+
+    #[test]
+    fn parse_and_cover_sccache_basedirs_handles_none_and_multiple_worktrees() {
+        assert!(parse_sccache_basedirs("Base directories                (none)\n").is_empty());
+        let parsed = parse_sccache_basedirs(
+            "Cache location                  Local disk: \"C:/cache/sccache\"\n\
+             Base directories                c:/users/user/susi-agents/antigravity/susi-commercial-apps/, c:/users/user/susi-agents/antigravity/wt-1/\n",
+        );
+        assert_eq!(parsed.len(), 2);
+        assert!(sccache_basedirs_cover(
+            &parsed,
+            Path::new(r"C:\Users\user\susi-agents\antigravity\wt-1"),
+        ));
+        assert!(!sccache_basedirs_cover(
+            &parsed,
+            Path::new(r"C:\Users\user\susi-agents\antigravity\wt-2"),
+        ));
+
+        let merged = merge_sccache_basedirs(
+            Path::new(r"C:\Users\user\susi-agents\antigravity\wt-2"),
+            &parsed,
+            None,
+        )
+        .unwrap();
+        assert_eq!(std::env::split_paths(&merged).count(), 3);
     }
 }
