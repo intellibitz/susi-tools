@@ -19,5 +19,9 @@
     ]
   },
   "created_by": "ANTIGRAVITY",
-  "created_unix": 1796852309
+  "created_unix": 1796852309,
+  "reuse": {
+    "decision": "existing",
+    "searched": "src/cargo_program.rs configure_sccache and active_sccache_binary"
+  }
 }
