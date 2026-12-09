@@ -1,0 +1,23 @@
+{
+  "id": "T-ANTIGRAVITY-12",
+  "title": "Clear empty CARGO_BUILD_RUSTC_WRAPPER on release sccache builds",
+  "goal": "",
+  "vision": "V-75",
+  "size": "m",
+  "deps": [],
+  "scope": [
+    "src/cargo_program.rs"
+  ],
+  "read": [],
+  "accept": {
+    "cmd": [
+      "cargo",
+      "nextest",
+      "run",
+      "--offline",
+      "--locked"
+    ]
+  },
+  "created_by": "ANTIGRAVITY",
+  "created_unix": 1796852309
+}
