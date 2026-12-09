@@ -1,0 +1,26 @@
+{
+  "id": "T-ANTIGRAVITY-10",
+  "title": "Fix cross-worktree sccache basedirs and skip incremental sccache overhead",
+  "goal": "",
+  "vision": "V-75",
+  "size": "s",
+  "deps": [],
+  "scope": [
+    "src/cargo_program.rs",
+    "src/speed.rs",
+    "src/gates.rs",
+    "docs/"
+  ],
+  "read": [],
+  "accept": {
+    "cmd": [
+      "cargo",
+      "nextest",
+      "run",
+      "--offline",
+      "--locked"
+    ]
+  },
+  "created_by": "ANTIGRAVITY",
+  "created_unix": 1796840323
+}
