@@ -443,29 +443,13 @@ fn group_steps_by_target(steps: Vec<Step>) -> Vec<Vec<Step>> {
     lanes
 }
 
+use crate::cargo_program::should_bypass_sccache;
+
 fn parallel_build_jobs(cores: usize, cargo_lanes: usize) -> Option<usize> {
     if cfg!(windows) && cargo_lanes >= 2 {
         Some((cores / cargo_lanes).max(1))
     } else {
         None
-    }
-}
-
-fn should_bypass_sccache(
-    rustc_wrapper: Option<&std::ffi::OsStr>,
-    cargo_build_wrapper: Option<&std::ffi::OsStr>,
-    gates_sccache: Option<&std::ffi::OsStr>,
-) -> bool {
-    if gates_sccache.is_some_and(|v| v == "1") || cargo_build_wrapper.is_some() {
-        return false;
-    }
-    match rustc_wrapper {
-        None => true,
-        Some(v) if v.is_empty() => true,
-        Some(v) => Path::new(v)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .is_some_and(|stem| stem.eq_ignore_ascii_case("sccache")),
     }
 }
 
@@ -1186,6 +1170,8 @@ fn run_step(work: &Path, step: &Step, build_jobs: Option<usize>) -> Gate {
         ) {
             cmd.env_remove("RUSTC_WRAPPER");
             cmd.env("CARGO_BUILD_RUSTC_WRAPPER", "");
+        } else {
+            crate::cargo_program::prepend_sccache_basedir(&mut cmd, cwd);
         }
     }
     let nextest = step.args.first().map(String::as_str) == Some("nextest");

@@ -57,6 +57,81 @@ pub fn command(work: &Path) -> Command {
     cmd
 }
 
+pub(crate) fn should_bypass_sccache(
+    rustc_wrapper: Option<&OsStr>,
+    cargo_build_wrapper: Option<&OsStr>,
+    gates_sccache: Option<&OsStr>,
+) -> bool {
+    if gates_sccache.is_some_and(|v| v == "1") || cargo_build_wrapper.is_some() {
+        return false;
+    }
+    match rustc_wrapper {
+        None => true,
+        Some(v) if v.is_empty() => true,
+        Some(v) => Path::new(v)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|stem| stem.eq_ignore_ascii_case("sccache")),
+    }
+}
+
+pub(crate) fn args_use_release_profile(args: &[&str]) -> bool {
+    args.contains(&"--release")
+        || args.contains(&"--profile=release")
+        || args.windows(2).any(|w| w == ["--profile", "release"])
+}
+
+fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    path
+}
+
+pub(crate) fn join_sccache_basedirs(work: &Path, existing: Option<&OsStr>) -> Option<OsString> {
+    let base =
+        strip_windows_verbatim(std::fs::canonicalize(work).unwrap_or_else(|_| work.to_path_buf()));
+    let mut dirs = vec![base.clone()];
+    if let Some(existing) = existing.filter(|v| !v.is_empty()) {
+        for entry in std::env::split_paths(existing) {
+            if !entry.as_os_str().is_empty() && !paths_equal(&entry, &base) {
+                dirs.push(entry);
+            }
+        }
+    }
+    std::env::join_paths(dirs).ok()
+}
+
+pub(crate) fn prepend_sccache_basedir(cmd: &mut Command, work: &Path) {
+    if let Some(joined) =
+        join_sccache_basedirs(work, std::env::var_os("SCCACHE_BASEDIRS").as_deref())
+    {
+        cmd.env("SCCACHE_BASEDIRS", joined);
+    }
+}
+
+/// Disables `sccache` wrapper overhead for incremental dev/test Cargo invocations unless
+/// explicitly forced, and ensures active `sccache` runs strip the exact checkout root `work` so
+/// builds in distinct worktrees hit the shared cache.
+pub(crate) fn configure_sccache(cmd: &mut Command, work: &Path, args: &[&str]) {
+    if !args_use_release_profile(args)
+        && should_bypass_sccache(
+            std::env::var_os("RUSTC_WRAPPER").as_deref(),
+            std::env::var_os("CARGO_BUILD_RUSTC_WRAPPER").as_deref(),
+            std::env::var_os("SUSI_GATES_SCCACHE").as_deref(),
+        )
+    {
+        cmd.env_remove("RUSTC_WRAPPER");
+        cmd.env("CARGO_BUILD_RUSTC_WRAPPER", "");
+    } else {
+        prepend_sccache_basedir(cmd, work);
+    }
+}
+
 /// Returns a `Command` for `rustfmt` running in `work`, using the toolchain's sibling
 /// `rustfmt` binary directly when resolved.
 pub fn rustfmt_command(work: &Path) -> Command {
@@ -288,5 +363,34 @@ mod tests {
         let parts: Vec<PathBuf> = std::env::split_paths(&joined).collect();
         assert_eq!(parts, vec![tc.clone(), cargo_bin]);
         assert_eq!(prepend_bin_to_path(&tc, Some(&joined)), None);
+    }
+
+    #[test]
+    fn args_use_release_profile_detects_release_flags() {
+        assert!(!args_use_release_profile(&["build", "--workspace"]));
+        assert!(!args_use_release_profile(&["nextest", "run"]));
+        assert!(args_use_release_profile(&["build", "--release"]));
+        assert!(args_use_release_profile(&["build", "--profile=release"]));
+        assert!(args_use_release_profile(&["build", "--profile", "release"]));
+    }
+
+    #[test]
+    fn join_sccache_basedirs_prepends_checkout_root_without_duplicating() {
+        let root = std::env::temp_dir().join(format!("susi-tools-sccache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let parent = root.join("agent");
+        let worktree = parent.join("wt-1");
+        std::fs::create_dir_all(&worktree).unwrap();
+
+        let joined = join_sccache_basedirs(&worktree, Some(parent.as_os_str())).unwrap();
+        let parts: Vec<PathBuf> = std::env::split_paths(&joined).collect();
+        assert_eq!(parts.len(), 2);
+        assert!(paths_equal(&parts[0], &worktree));
+        assert!(paths_equal(&parts[1], &parent));
+
+        let deduped = join_sccache_basedirs(&worktree, Some(&joined)).unwrap();
+        assert_eq!(std::env::split_paths(&deduped).count(), 2);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

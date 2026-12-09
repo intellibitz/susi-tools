@@ -917,6 +917,7 @@ fn run_cargo(
 ) -> Result<(i32, String), String> {
     let mut cmd = crate::cargo_program::command(work);
     cmd.args(args);
+    crate::cargo_program::configure_sccache(&mut cmd, work, args);
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
     let (threads, spawn) = nextest_env_overrides(
         args,
