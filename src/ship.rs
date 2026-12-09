@@ -287,7 +287,7 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn git(&self, dir: &Path, args: &[&str]) -> String {
-            let out = Command::new(crate::git_program::path())
+            let out = crate::git_program::command()
                 .current_dir(dir)
                 .args([
                     "-c",

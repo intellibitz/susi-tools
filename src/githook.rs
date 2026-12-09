@@ -387,7 +387,7 @@ fn formatting(repo: &Repo, staged: &[Staged]) -> Result<(), Stop> {
         }
     }
     let quick = by_edition.iter().all(|(edition, files)| {
-        std::process::Command::new("rustfmt")
+        crate::cargo_program::rustfmt_command(work)
             .args(["--edition", edition, "--check"])
             .args(files)
             .stdout(std::process::Stdio::null())
@@ -398,9 +398,8 @@ fn formatting(repo: &Repo, staged: &[Staged]) -> Result<(), Stop> {
     if quick {
         return Ok(());
     }
-    let full = std::process::Command::new("cargo")
+    let full = crate::cargo_program::command(work)
         .args(["fmt", "--all", "--check"])
-        .current_dir(work)
         .status()
         .is_ok_and(|s| s.success());
     if full {

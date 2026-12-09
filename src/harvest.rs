@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Output, Stdio};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -124,7 +124,7 @@ impl Git {
     }
 
     fn output(&self, args: &[&str], input: Option<&[u8]>) -> Result<Output> {
-        let mut command = Command::new(crate::git_program::path());
+        let mut command = crate::git_program::command();
         command
             .current_dir(&self.root)
             .arg("--literal-pathspecs")
@@ -209,7 +209,7 @@ impl Git {
         }
         let mut slot = self.objects.borrow_mut();
         if slot.is_none() {
-            let mut command = Command::new(crate::git_program::path());
+            let mut command = crate::git_program::command();
             command
                 .current_dir(&self.root)
                 .args([

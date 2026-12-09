@@ -37,7 +37,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Instant;
 
 #[cfg(test)]
@@ -443,6 +443,32 @@ fn group_steps_by_target(steps: Vec<Step>) -> Vec<Vec<Step>> {
     lanes
 }
 
+fn parallel_build_jobs(cores: usize, cargo_lanes: usize) -> Option<usize> {
+    if cfg!(windows) && cargo_lanes >= 2 {
+        Some((cores / cargo_lanes).max(1))
+    } else {
+        None
+    }
+}
+
+fn should_bypass_sccache(
+    rustc_wrapper: Option<&std::ffi::OsStr>,
+    cargo_build_wrapper: Option<&std::ffi::OsStr>,
+    gates_sccache: Option<&std::ffi::OsStr>,
+) -> bool {
+    if gates_sccache.is_some_and(|v| v == "1") || cargo_build_wrapper.is_some() {
+        return false;
+    }
+    match rustc_wrapper {
+        None => true,
+        Some(v) if v.is_empty() => true,
+        Some(v) => Path::new(v)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|stem| stem.eq_ignore_ascii_case("sccache")),
+    }
+}
+
 fn run_lanes(work: &Path, lanes: &[Vec<Step>]) -> Vec<Gate> {
     // `SUSI_GATES_SERIAL=1` runs the lanes one after another instead of side by side: a host
     // where the parallel lanes' cargo processes contend on the shared target and flake (the
@@ -450,16 +476,26 @@ fn run_lanes(work: &Path, lanes: &[Vec<Step>]) -> Vec<Gate> {
     if serial_mode() {
         return lanes
             .iter()
-            .flat_map(|lane| lane.iter().map(|s| run_step(work, s)))
+            .flat_map(|lane| lane.iter().map(|s| run_step(work, s, None)))
             .collect();
     }
+    let build_jobs = if std::env::var_os("CARGO_BUILD_JOBS").is_none() {
+        let cargo_lanes = lanes
+            .iter()
+            .filter(|lane| lane.iter().any(|s| step_lock_group(s).is_some()))
+            .count();
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        parallel_build_jobs(cores, cargo_lanes)
+    } else {
+        None
+    };
     std::thread::scope(|scope| {
         let handles: Vec<_> = lanes
             .iter()
             .map(|lane| {
                 scope.spawn(move || {
                     lane.iter()
-                        .map(|s| run_step(work, s))
+                        .map(|s| run_step(work, s, build_jobs))
                         .collect::<Vec<Gate>>()
                 })
             })
@@ -1076,9 +1112,8 @@ fn run_parallel_fmt(work: &Path, step: &Step) -> Gate {
             .map(|chunk| {
                 scope.spawn(move || {
                     let args = format_args(Some(chunk));
-                    match Command::new("cargo")
+                    match crate::cargo_program::command(cwd)
                         .args(&args)
-                        .current_dir(cwd)
                         .stdin(Stdio::null())
                         .stdout(Stdio::piped())
                         .stderr(Stdio::piped())
@@ -1123,14 +1158,14 @@ fn run_parallel_fmt(work: &Path, step: &Step) -> Gate {
     }
 }
 
-fn run_step(work: &Path, step: &Step) -> Gate {
+fn run_step(work: &Path, step: &Step, build_jobs: Option<usize>) -> Gate {
     if use_parallel_fmt(step, serial_mode()) {
         return run_parallel_fmt(work, step);
     }
-    let mut cmd = Command::new("cargo");
     let directory = step.directory.as_ref().map(|dir| work.join(dir));
+    let cwd = directory.as_deref().unwrap_or(work);
+    let mut cmd = crate::cargo_program::command(cwd);
     cmd.args(&step.args)
-        .current_dir(directory.as_deref().unwrap_or(work))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1139,6 +1174,19 @@ fn run_step(work: &Path, step: &Step) -> Gate {
     }
     if step.cross {
         cmd.env("SUSI_CROSS_CHECK", "1");
+    }
+    if step_lock_group(step).is_some() {
+        if let Some(jobs) = build_jobs {
+            cmd.env("CARGO_BUILD_JOBS", jobs.to_string());
+        }
+        if should_bypass_sccache(
+            std::env::var_os("RUSTC_WRAPPER").as_deref(),
+            std::env::var_os("CARGO_BUILD_RUSTC_WRAPPER").as_deref(),
+            std::env::var_os("SUSI_GATES_SCCACHE").as_deref(),
+        ) {
+            cmd.env_remove("RUSTC_WRAPPER");
+            cmd.env("CARGO_BUILD_RUSTC_WRAPPER", "");
+        }
     }
     let nextest = step.args.first().map(String::as_str) == Some("nextest");
     let threads = if nextest {
@@ -1416,7 +1464,7 @@ mod tests {
         let manifest = nested.join("Cargo.toml");
         let extra = nested.join("extra/src/lib.rs");
         let format = apart_steps(&root.join("target"), "nested workspace", &[]).remove(0);
-        let run = || run_step(&root, &format);
+        let run = || run_step(&root, &format, None);
         std::fs::create_dir_all(nested.join("src")).unwrap();
         std::fs::write(nested.join("src/lib.rs"), good).unwrap();
 
@@ -1960,5 +2008,36 @@ mod tests {
             cfg_dirty.tail
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sccache_bypass_and_parallel_build_jobs_honor_overrides() {
+        assert_eq!(parallel_build_jobs(28, 1), None);
+        if cfg!(windows) {
+            assert_eq!(parallel_build_jobs(28, 2), Some(14));
+            assert_eq!(parallel_build_jobs(28, 6), Some(4));
+        }
+
+        assert!(should_bypass_sccache(None, None, None));
+        assert!(should_bypass_sccache(
+            Some(std::ffi::OsStr::new("C:/scoop/sccache.exe")),
+            None,
+            None
+        ));
+        assert!(!should_bypass_sccache(
+            Some(std::ffi::OsStr::new("custom-wrapper")),
+            None,
+            None
+        ));
+        assert!(!should_bypass_sccache(
+            None,
+            None,
+            Some(std::ffi::OsStr::new("1"))
+        ));
+        assert!(!should_bypass_sccache(
+            None,
+            Some(std::ffi::OsStr::new("sccache")),
+            None
+        ));
     }
 }

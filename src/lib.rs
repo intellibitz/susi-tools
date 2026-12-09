@@ -6,6 +6,7 @@
 pub mod agent;
 pub mod backup;
 pub mod board;
+pub mod cargo_program;
 pub mod check;
 pub mod claims;
 pub mod cli;

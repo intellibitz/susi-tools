@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::io::Read as _;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 const MINIMUM_LINES: usize = 12;
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -144,7 +144,7 @@ fn find(work: &Path) -> Result<Vec<Copy>, String> {
 }
 
 fn git(work: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new(crate::git_program::path())
+    let output = crate::git_program::command()
         .current_dir(work)
         .args(args)
         .stdin(Stdio::null())

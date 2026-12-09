@@ -15,7 +15,21 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::OnceLock;
+
+/// Returns a `Command` for the resolved `git` program with console windows suppressed on
+/// Windows.
+#[allow(dead_code)]
+pub fn command() -> Command {
+    let mut cmd = Command::new(path());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
 
 /// The program every `git` command of this run starts.
 pub fn path() -> &'static Path {

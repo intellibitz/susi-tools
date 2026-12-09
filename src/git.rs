@@ -455,7 +455,7 @@ fn pairs(text: &str) -> Vec<(String, String)> {
 /// hook stage, the index Git named for the hook is kept (`keep_hook_index`).
 /// The program is the real `git` (`git_program`), never Git for Windows' launcher.
 fn base_command() -> Command {
-    let mut command = Command::new(crate::git_program::path());
+    let mut command = crate::git_program::command();
     for (name, _) in std::env::vars_os() {
         let upper = name.to_string_lossy().to_ascii_uppercase();
         if upper.starts_with("GIT_")

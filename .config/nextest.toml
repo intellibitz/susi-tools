@@ -13,3 +13,7 @@ not (
   | test(ship_refuses_direct_main_without_passing_gates_receipt_end_to_end)
 )
 """
+
+[[profile.default.overrides]]
+filter = 'test(a_host_lands_what_passes_its_gates_and_tells_once_what_does_not) or test(ship_prints_a_heads_up_to_you_once) or test(a_task_of_susis_queue_claims_files_in_another_repository_and_keeps_them_across_a_ship) or test(a_host_does_not_land_work_that_main_has_moved_past) or test(ship_refuses_direct_main_without_passing_gates_receipt_and_allows_task_records)'
+priority = 100

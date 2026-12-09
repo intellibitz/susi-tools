@@ -640,8 +640,7 @@ fn featured_from_packages(packages: &[Json]) -> Vec<String> {
 }
 
 fn inspect_from_metadata(work: &Path) -> Option<WorkspaceInfo> {
-    let out = Command::new("cargo")
-        .current_dir(work)
+    let out = crate::cargo_program::command(work)
         .args([
             "metadata",
             "--no-deps",
@@ -916,8 +915,8 @@ fn run_cargo(
     args: &[&str],
     target_dir: Option<&Path>,
 ) -> Result<(i32, String), String> {
-    let mut cmd = Command::new("cargo");
-    cmd.current_dir(work).args(args);
+    let mut cmd = crate::cargo_program::command(work);
+    cmd.args(args);
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
     let (threads, spawn) = nextest_env_overrides(
         args,
@@ -949,7 +948,7 @@ fn measure_cargo(operation: &str, work: &Path, args: &[&str], target_dir: Option
 fn measure_git(operation: &str, work: &Path, args: &[&str]) -> Row {
     let mut command = vec!["git".to_owned()];
     command.extend(args.iter().map(|s| (*s).to_owned()));
-    let mut cmd = Command::new(crate::git_program::path());
+    let mut cmd = crate::git_program::command();
     for (name, _) in std::env::vars_os() {
         let upper = name.to_string_lossy().to_ascii_uppercase();
         if upper.starts_with("GIT_")
