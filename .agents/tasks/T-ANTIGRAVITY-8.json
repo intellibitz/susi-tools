@@ -1,0 +1,25 @@
+{
+  "id": "T-ANTIGRAVITY-8",
+  "title": "Accelerate Windows build, library caching, and speed/workflow runners",
+  "goal": "",
+  "vision": "V-75",
+  "size": "s",
+  "deps": [],
+  "scope": [
+    "Cargo.toml",
+    "src",
+    "tests"
+  ],
+  "read": [],
+  "accept": {
+    "cmd": [
+      "cargo",
+      "nextest",
+      "run",
+      "--offline",
+      "--locked"
+    ]
+  },
+  "created_by": "ANTIGRAVITY",
+  "created_unix": 1796826839
+}
