@@ -6,15 +6,7 @@
 //! `LOCAL_HARVEST_LEGACY`), the Windows host; elsewhere it is refused.
 #![forbid(unsafe_code)]
 
-#[path = "../git_program.rs"]
-mod git_program;
-#[path = "../harvest.rs"]
-mod harvest;
-#[path = "../json.rs"]
-#[allow(dead_code)] // local-harvest only reads JSON; the writing half serves susi-tools.
-mod json;
-#[path = "../sha256.rs"]
-mod sha256;
+use susi_tools::harvest;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

@@ -44,7 +44,7 @@ use std::time::Instant;
 use crate::speed::line_seconds as live_line;
 use crate::speed::{line_seconds, workspace_packages};
 
-mod copies;
+pub mod copies;
 
 /// One gate's result.
 pub struct Gate {
@@ -240,7 +240,7 @@ fn fmt_chunks(packages: &[String], max_chunks: usize) -> Vec<Vec<String>> {
     chunks
 }
 
-fn serial_mode() -> bool {
+pub(crate) fn serial_mode() -> bool {
     std::env::var_os("SUSI_GATES_SERIAL").is_some_and(|v| v != "0")
 }
 
@@ -1038,6 +1038,23 @@ fn plan(
     }
 }
 
+pub(crate) fn parallel_fmt_check(work: &Path, packages: &[String]) -> Option<(i32, String)> {
+    let chunks = fmt_chunks(packages, FMT_PARALLEL_CAP);
+    if chunks.is_empty() {
+        return None;
+    }
+    let step = Step {
+        name: "format",
+        args: owned(["fmt", "--all", "--check"]),
+        fmt_chunks: chunks,
+        directory: None,
+        target: None,
+        cross: false,
+    };
+    let gate = run_parallel_fmt(work, &step);
+    Some((if gate.ok { 0 } else { 1 }, gate.tail))
+}
+
 fn run_parallel_fmt(work: &Path, step: &Step) -> Gate {
     let directory = step.directory.as_ref().map(|dir| work.join(dir));
     let cwd = directory.as_deref().unwrap_or(work);
@@ -1189,7 +1206,7 @@ fn run_step(work: &Path, step: &Step) -> Gate {
 /// 24.3 s with 4 test threads, 18.4 s with 8 and 17.9 s with 16; T-CLOUDCLAUDE-1). On Windows,
 /// process creation serializes and 56 threads thrashes the host and triggers transient flakes
 /// (T-DEEPSEEK-6; measured again 2026-12-06), so the default is capped at 8 threads there.
-fn test_threads(cores: usize, named: Option<&std::ffi::OsStr>) -> Option<String> {
+pub(crate) fn test_threads(cores: usize, named: Option<&std::ffi::OsStr>) -> Option<String> {
     match named {
         Some(_) => None,
         #[cfg(windows)]
@@ -1205,7 +1222,7 @@ fn test_threads(cores: usize, named: Option<&std::ffi::OsStr>) -> Option<String>
 /// Susi's customer suite (352 starts of nextest's 32 MB program), and Susi's phase 1 took 8.1 to
 /// 8.4 s without it, 9.4 to 10.0 s with it (Susi's docs/speed.md, "The walks run apart from the
 /// line"; T-CLOUDCLAUDE-7).
-fn double_spawn(named: Option<&std::ffi::OsStr>) -> Option<&'static str> {
+pub(crate) fn double_spawn(named: Option<&std::ffi::OsStr>) -> Option<&'static str> {
     match named {
         Some(_) => None,
         None => Some("0"),

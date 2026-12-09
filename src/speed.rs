@@ -379,13 +379,37 @@ pub fn run(repo: &Repo, cfg: &Config<'_>) -> Result<Report, String> {
             )]
         });
         let rest = scope.spawn(|| {
-            vec![
+            let fmt_row = if !crate::gates::serial_mode() {
+                let started = Instant::now();
+                match crate::gates::parallel_fmt_check(&work, &info.packages) {
+                    Some(res) => finish_row(
+                        "cargo fmt --all --check",
+                        vec![
+                            "cargo".to_owned(),
+                            "fmt".to_owned(),
+                            "--all".to_owned(),
+                            "--check".to_owned(),
+                        ],
+                        started.elapsed(),
+                        Ok(res),
+                    ),
+                    None => measure_cargo(
+                        "cargo fmt --all --check",
+                        &work,
+                        &["fmt", "--all", "--check"],
+                        None,
+                    ),
+                }
+            } else {
                 measure_cargo(
                     "cargo fmt --all --check",
                     &work,
                     &["fmt", "--all", "--check"],
                     None,
-                ),
+                )
+            };
+            vec![
+                fmt_row,
                 measure_git("git status", &work, &["status"]),
                 measure_git("git fetch", &work, &["fetch"]),
                 measure_workflow_check(&work, self_exe.as_deref(), cfg.agent),
@@ -872,6 +896,21 @@ impl Drop for TempTargetDir {
     }
 }
 
+fn nextest_env_overrides(
+    args: &[&str],
+    cores: usize,
+    named_threads: Option<&std::ffi::OsStr>,
+    named_double_spawn: Option<&std::ffi::OsStr>,
+) -> (Option<String>, Option<&'static str>) {
+    if args.first().copied() != Some("nextest") {
+        return (None, None);
+    }
+    (
+        crate::gates::test_threads(cores, named_threads),
+        crate::gates::double_spawn(named_double_spawn),
+    )
+}
+
 fn run_cargo(
     work: &Path,
     args: &[&str],
@@ -879,6 +918,19 @@ fn run_cargo(
 ) -> Result<(i32, String), String> {
     let mut cmd = Command::new("cargo");
     cmd.current_dir(work).args(args);
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    let (threads, spawn) = nextest_env_overrides(
+        args,
+        cores,
+        std::env::var_os("NEXTEST_TEST_THREADS").as_deref(),
+        std::env::var_os("NEXTEST_DOUBLE_SPAWN").as_deref(),
+    );
+    if let Some(threads) = threads {
+        cmd.env("NEXTEST_TEST_THREADS", threads);
+    }
+    if let Some(spawn) = spawn {
+        cmd.env("NEXTEST_DOUBLE_SPAWN", spawn);
+    }
     if let Some(dir) = target_dir {
         cmd.env("CARGO_TARGET_DIR", dir)
             .env_remove("CARGO_BUILD_TARGET_DIR");
@@ -1198,5 +1250,27 @@ mod tests {
             panic!("expected array");
         };
         assert_eq!(featured_from_packages(&desktop_pkgs), vec!["gui-app"]);
+    }
+
+    #[test]
+    fn nextest_env_overrides_match_gates_without_clobbering_explicit_settings() {
+        assert_eq!(
+            nextest_env_overrides(&["build", "--workspace"], 28, None, None),
+            (None, None)
+        );
+        let expected_threads = if cfg!(windows) { "8" } else { "56" };
+        assert_eq!(
+            nextest_env_overrides(&["nextest", "run"], 28, None, None),
+            (Some(expected_threads.to_owned()), Some("0"))
+        );
+        assert_eq!(
+            nextest_env_overrides(
+                &["nextest", "run"],
+                28,
+                Some(std::ffi::OsStr::new("4")),
+                Some(std::ffi::OsStr::new("1")),
+            ),
+            (None, None)
+        );
     }
 }

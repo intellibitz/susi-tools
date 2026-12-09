@@ -11,6 +11,10 @@
     "tests"
   ],
   "read": [],
+  "reuse": {
+    "decision": "existing",
+    "searched": "susi-tools Cargo.toml, src/{gates,speed,check,main,bin/local-harvest}.rs, and susi/Cargo.toml (T-CLAUDE-88, T-ANTIGRAVITY-106)"
+  },
   "accept": {
     "cmd": [
       "cargo",

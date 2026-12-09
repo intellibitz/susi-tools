@@ -6,8 +6,7 @@ use std::process::Command;
 
 use crate::git_program;
 
-#[path = "../../src/gates/copies.rs"]
-mod copies_impl;
+use susi_tools::gates::copies as copies_impl;
 
 struct Fixture {
     root: PathBuf,
@@ -21,10 +20,13 @@ impl Drop for Fixture {
 
 impl Fixture {
     fn new() -> Fixture {
+        let thread = std::thread::current()
+            .name()
+            .unwrap_or("test")
+            .replace(':', "_");
         let root = std::env::temp_dir().join(format!(
-            "susi-tools-copies-test-{}-{}",
+            "susi-tools-copies-test-{}-{thread}",
             std::process::id(),
-            std::thread::current().name().unwrap_or("test")
         ));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("src")).unwrap();
@@ -97,10 +99,13 @@ fn reports_long_source_copy_but_not_short_or_tests_copy() {
 
 #[test]
 fn short_edits_early_exit_with_no_copies() {
+    let thread = std::thread::current()
+        .name()
+        .unwrap_or("test")
+        .replace(':', "_");
     let root = std::env::temp_dir().join(format!(
-        "susi-tools-copies-short-{}-{}",
+        "susi-tools-copies-short-{}-{thread}",
         std::process::id(),
-        std::thread::current().name().unwrap_or("test")
     ));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("src")).unwrap();

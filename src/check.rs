@@ -200,7 +200,20 @@ fn board_check_to(
     agent: &str,
     out: &mut dyn std::io::Write,
 ) -> Result<(), String> {
-    let (items, last) = recent_items(repo, remote, LOOK_BACK)?;
+    board_check_with_refs(repo, remote, agent, None, out)
+}
+
+fn board_check_with_refs(
+    repo: &Repo,
+    remote: &str,
+    agent: &str,
+    prefetched_refs: Option<Vec<(String, String)>>,
+    out: &mut dyn std::io::Write,
+) -> Result<(), String> {
+    let (items, last) = match prefetched_refs {
+        Some(refs) => recent_items_from(repo, remote, &board::numbered(refs), LOOK_BACK)?,
+        None => recent_items(repo, remote, LOOK_BACK)?,
+    };
     let _ = writeln!(
         out,
         "board on `{remote}`: last item is {last}; you are `{agent}`"
@@ -228,7 +241,19 @@ fn workflow_check_to(
     agent: &str,
     out: &mut dyn std::io::Write,
 ) -> Result<(), String> {
-    let main = crate::tasks::fetch_main(repo, remote)?;
+    let board_git_dir = board.git_dir().to_path_buf();
+    let (main_res, board_refs_res) = std::thread::scope(|scope| {
+        let board_handle = scope.spawn(move || {
+            Repo::open(&board_git_dir)
+                .and_then(|b| b.remote_refs("origin", &["refs/board/items/*"]))
+        });
+        let main_res = crate::tasks::fetch_main(repo, remote);
+        let board_refs_res = board_handle
+            .join()
+            .unwrap_or_else(|_| Err("board ls-remote worker panicked".to_owned()));
+        (main_res, board_refs_res)
+    });
+    let main = main_res?;
     let ids = repo.read(&["rev-parse", "HEAD", &main])?;
     let mut ids = ids.lines().map(str::trim);
     let (Some(head), Some(tip)) = (ids.next(), ids.next()) else {
@@ -346,7 +371,7 @@ fn workflow_check_to(
             }
         }
     }
-    board_check_to(board, "origin", agent, out)?;
+    board_check_with_refs(board, "origin", agent, board_refs_res.ok(), out)?;
     let state = crate::claims::State::read(repo, remote)?;
     let token = crate::agent::token(agent)?;
     let now = crate::time::now_unix();

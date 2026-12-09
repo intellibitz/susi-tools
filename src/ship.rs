@@ -271,6 +271,7 @@ pub fn trailers(repo: &Repo, range: &str) -> Result<Vec<String>, String> {
 pub(crate) mod tests {
     use super::*;
     use std::path::PathBuf;
+    #[cfg(unix)]
     use std::time::{Duration, Instant};
 
     pub(crate) struct TempRepos {

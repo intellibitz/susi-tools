@@ -103,6 +103,12 @@ impl Sha256 {
     }
 }
 
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// The digest of `bytes`.
 pub fn of(bytes: &[u8]) -> String {
     let mut hash = Sha256::new();
