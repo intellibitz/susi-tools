@@ -195,14 +195,6 @@ pub(crate) fn join_sccache_basedirs(work: &Path, existing: Option<&OsStr>) -> Op
     merge_sccache_basedirs(work, &[], existing)
 }
 
-pub(crate) fn prepend_sccache_basedir(cmd: &mut Command, work: &Path) {
-    if let Some(joined) =
-        join_sccache_basedirs(work, std::env::var_os("SCCACHE_BASEDIRS").as_deref())
-    {
-        cmd.env("SCCACHE_BASEDIRS", joined);
-    }
-}
-
 /// Ensures the running `sccache` daemon (if used) was started with `work` in its
 /// `SCCACHE_BASEDIRS`, because `sccache` reads `SCCACHE_BASEDIRS` only at daemon startup.
 #[cfg(not(test))]
@@ -260,37 +252,65 @@ fn ensure_sccache_server_basedirs(_sccache: &Path, _work: &Path, _existing: Opti
 /// explicitly forced, and ensures active `sccache` runs enable `SCCACHE_EXE` for release builds
 /// and cover `work` in the running `sccache` daemon's `SCCACHE_BASEDIRS` so cross-worktree builds
 /// hit the shared cache.
+struct SccacheEnv<'a> {
+    rustc_wrapper: Option<&'a OsStr>,
+    cargo_build_wrapper: Option<&'a OsStr>,
+    gates_sccache: Option<&'a OsStr>,
+    sccache_exe: Option<&'a OsStr>,
+    existing_basedirs: Option<&'a OsStr>,
+}
+
 pub(crate) fn configure_sccache(cmd: &mut Command, work: &Path, args: &[&str]) {
     let rustc_wrapper = std::env::var_os("RUSTC_WRAPPER");
     let cargo_build_wrapper = std::env::var_os("CARGO_BUILD_RUSTC_WRAPPER");
     let gates_sccache = std::env::var_os("SUSI_GATES_SCCACHE");
+    let sccache_exe = std::env::var_os("SCCACHE_EXE");
+    let existing_basedirs = std::env::var_os("SCCACHE_BASEDIRS");
+    configure_sccache_with_env(
+        cmd,
+        work,
+        args,
+        &SccacheEnv {
+            rustc_wrapper: rustc_wrapper.as_deref(),
+            cargo_build_wrapper: cargo_build_wrapper.as_deref(),
+            gates_sccache: gates_sccache.as_deref(),
+            sccache_exe: sccache_exe.as_deref(),
+            existing_basedirs: existing_basedirs.as_deref(),
+        },
+    );
+}
+
+fn configure_sccache_with_env(cmd: &mut Command, work: &Path, args: &[&str], env: &SccacheEnv<'_>) {
     let is_release = args_use_release_profile(args);
     if !is_release
         && should_bypass_sccache(
-            rustc_wrapper.as_deref(),
-            cargo_build_wrapper.as_deref(),
-            gates_sccache.as_deref(),
+            env.rustc_wrapper,
+            env.cargo_build_wrapper,
+            env.gates_sccache,
         )
     {
         cmd.env_remove("RUSTC_WRAPPER");
         cmd.env("CARGO_BUILD_RUSTC_WRAPPER", "");
     } else {
-        let sccache_exe = std::env::var_os("SCCACHE_EXE");
-        let existing_basedirs = std::env::var_os("SCCACHE_BASEDIRS");
         if let Some(sccache) = active_sccache_binary(
-            rustc_wrapper.as_deref(),
-            cargo_build_wrapper.as_deref(),
-            sccache_exe.as_deref(),
+            env.rustc_wrapper,
+            env.cargo_build_wrapper,
+            env.sccache_exe,
             is_release,
         ) {
-            if rustc_wrapper.as_deref().is_none_or(OsStr::is_empty)
-                && cargo_build_wrapper.as_deref().is_none_or(OsStr::is_empty)
+            if env.rustc_wrapper.is_none_or(OsStr::is_empty)
+                && env.cargo_build_wrapper.is_none_or(OsStr::is_empty)
             {
+                if env.cargo_build_wrapper.is_some_and(OsStr::is_empty) {
+                    cmd.env_remove("CARGO_BUILD_RUSTC_WRAPPER");
+                }
                 cmd.env("RUSTC_WRAPPER", &sccache);
             }
-            ensure_sccache_server_basedirs(&sccache, work, existing_basedirs.as_deref());
+            ensure_sccache_server_basedirs(&sccache, work, env.existing_basedirs);
         }
-        prepend_sccache_basedir(cmd, work);
+        if let Some(joined) = join_sccache_basedirs(work, env.existing_basedirs) {
+            cmd.env("SCCACHE_BASEDIRS", joined);
+        }
     }
 }
 
@@ -599,5 +619,67 @@ mod tests {
         )
         .unwrap();
         assert_eq!(std::env::split_paths(&merged).count(), 3);
+    }
+
+    #[test]
+    fn configure_sccache_clears_empty_cargo_build_wrapper_on_release() {
+        let root =
+            std::env::temp_dir().join(format!("susi-tools-sccache-release-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let fake_sccache = root.join(if cfg!(windows) {
+            "sccache.exe"
+        } else {
+            "sccache"
+        });
+        std::fs::write(&fake_sccache, b"").unwrap();
+
+        let mut release_cmd = Command::new("cargo");
+        configure_sccache_with_env(
+            &mut release_cmd,
+            &root,
+            &["build", "--release"],
+            &SccacheEnv {
+                rustc_wrapper: None,
+                cargo_build_wrapper: Some(OsStr::new("")),
+                gates_sccache: None,
+                sccache_exe: Some(fake_sccache.as_os_str()),
+                existing_basedirs: None,
+            },
+        );
+        let envs: Vec<(OsString, Option<OsString>)> = release_cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(OsStr::to_os_string)))
+            .collect();
+        assert!(envs.contains(&(
+            OsString::from("RUSTC_WRAPPER"),
+            Some(fake_sccache.into_os_string()),
+        )));
+        assert!(envs.contains(&(OsString::from("CARGO_BUILD_RUSTC_WRAPPER"), None)));
+
+        let mut dev_cmd = Command::new("cargo");
+        configure_sccache_with_env(
+            &mut dev_cmd,
+            &root,
+            &["test"],
+            &SccacheEnv {
+                rustc_wrapper: Some(OsStr::new("sccache")),
+                cargo_build_wrapper: None,
+                gates_sccache: None,
+                sccache_exe: None,
+                existing_basedirs: None,
+            },
+        );
+        let dev_envs: Vec<(OsString, Option<OsString>)> = dev_cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(OsStr::to_os_string)))
+            .collect();
+        assert!(dev_envs.contains(&(OsString::from("RUSTC_WRAPPER"), None)));
+        assert!(dev_envs.contains(&(
+            OsString::from("CARGO_BUILD_RUSTC_WRAPPER"),
+            Some(OsString::new()),
+        )));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
