@@ -3,12 +3,13 @@
 This page is kept here, in Susi Tools, for both repositories of the Susi AI OS
 ecosystem; Susi points to it.
 
-## Three live repositories
+## Four live repositories
 
 | Name | Repository | What it is | Licence | Public |
 |---|---|---|---|---|
 | **Susi** | `susi` | The commercial AI OS product: **Susi Buddy Free (`$0`)** as the single cross-platform flagship app plus paid licensed Walls installed in-app via Marketplace, built on dynamic embedded-brain Lego DSL Bricks & Walls (`Goals -> Bricks -> Walls -> Approval-Verified Results`). It is the primary. | Proprietary | No |
 | **Susi Buddy** | `susi-buddy` | The public flagship showcase, immutable signed 6-OS release hub, developer package-manager manifests (`Scoop`, `WinGet`, phased `Homebrew`), and open `susi.user-dsl/v1` starter recipe gallery (`github.com/intellibitz/susi-buddy`, `gitlab.com/intellibitz/susi-buddy`). Carries **zero runtime source code**. | Apache-2.0 (docs, schemas, recipes, manifests) + Trademark Reservation; release binaries governed by `https://susi.thevar.cc/terms` | Yes |
+| **Susi Marketplace** | `susi-marketplace` | The public Open Free-Wall Registry & Creator Directory (`github.com/intellibitz/susi-marketplace`, `gitlab.com/intellibitz/susi-marketplace`, web storefront `https://susi.thevar.cc/marketplace`): mirrors all `Live` `$0` Apache-2.0 Official Free Starter & CEO-approved Community `susi.user-dsl/v1` Walls (`allow_code_execution: false`, 5-layer scanned). Carries **zero runtime source code, billing code, or paid commercial walls**. | Apache-2.0 (declarative JSON walls, schemas, validator, docs) + Trademark Reservation | Yes |
 | **Susi Tools** | `susi-tools` | Everything used only while developing, testing and releasing Susi. None of it ships inside a production program. | Apache-2.0 | Yes |
 
 **Susi Core** (`susi-core`), the public library repository, was retired on
@@ -34,20 +35,24 @@ history, and its README names the last commit holding it.
   repository, so agents work from any machine. GitHub and GitLab are
   storage and branding only: Susi's private backups and the public copies of
   Susi Buddy (`github.com/intellibitz/susi-buddy`,
-  `gitlab.com/intellibitz/susi-buddy`) and Susi Tools
+  `gitlab.com/intellibitz/susi-buddy`), Susi Marketplace
+  (`github.com/intellibitz/susi-marketplace`,
+  `gitlab.com/intellibitz/susi-marketplace`), and Susi Tools
   (`github.com/intellibitz/susi-tools`, `gitlab.com/intellibitz/susi-tools`).
   Every ship pushes them in the background; nothing is fetched from them.
   Public copies carry `main` and signed release tags only, and every push of a
   public repository passes the firewall Susi keeps (which additionally blocks
   all runtime source-code files, binaries, keys, and GitHub Actions in
-  `susi-buddy`).
+  `susi-buddy` and `susi-marketplace`).
 - **Published one way.** No outside pull request, patch or commit is merged.
-  Community users may submit free `susi.user-dsl/v1` recipes, bug reports, and
-  ideas via GitHub Issues & Discussions on `intellibitz/susi-buddy`, which are
-  validated locally and published one-way from Cloudflare. Anyone may fork
-  Susi Tools or Susi Buddy's open DSL recipes under Apache-2.0, which grants
-  rights to those files, not to the Susi, Susi Buddy, or IntelliBitz names or
-  marks.
+  Community users may publish free `susi.user-dsl/v1` Walls directly inside
+  Susi Buddy (`Settings -> Marketplace`), or submit recipes, reports, and
+  ideas via GitHub Issues & Discussions on `intellibitz/susi-marketplace` and
+  `intellibitz/susi-buddy`, which are scanned and published one-way from
+  Cloudflare. Anyone may fork Susi Tools, Susi Marketplace's free walls, or
+  Susi Buddy's open DSL recipes under Apache-2.0, which grants rights to those
+  files, not to the Susi, Susi Buddy, Susi Marketplace, or IntelliBitz names
+  or marks.
 
 ## Where it stands (updated 2026-12-14)
 

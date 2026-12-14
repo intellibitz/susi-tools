@@ -6,10 +6,12 @@ Susi is the AI OS product: the private, licensed commercial apps (repository
 `susi`; agents' clones sit in folders named `susi`, with `susi-commercial-apps`
 still accepted as a fallback).
 It is the primary. **Looking for Susi Buddy Free (`$0`) downloads, 6-OS
-installers, or the open `susi.user-dsl/v1` starter recipe gallery?** Visit the
-public flagship showcase repository at
+installers, or free Apache-2.0 community Walls?** Visit the public flagship
+showcase repository at
 [`github.com/intellibitz/susi-buddy`](https://github.com/intellibitz/susi-buddy)
-(zero runtime source code; signed releases & Apache-2.0 DSL recipes). Susi Tools
+and the public Susi Marketplace Open Free-Wall Registry at
+[`github.com/intellibitz/susi-marketplace`](https://github.com/intellibitz/susi-marketplace)
+(zero runtime source code; signed releases & Apache-2.0 DSL walls). Susi Tools
 (this repository, `susi-tools`, public, Apache-2.0) holds everything used only
 while developing, testing and releasing Susi; nothing here ships inside a
 production program. Susi Core, the public library repository, was retired on
