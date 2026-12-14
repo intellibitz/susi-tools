@@ -1,0 +1,26 @@
+{
+  "id": "T-ANTIGRAVITY-13",
+  "title": "Hardening: scrub public leaks, fix security bypasses & perf",
+  "goal": "",
+  "vision": "V-112",
+  "size": "m",
+  "deps": [],
+  "scope": [
+    "src",
+    "scripts",
+    "tests",
+    "README.md"
+  ],
+  "read": [],
+  "accept": {
+    "cmd": [
+      "cargo",
+      "nextest",
+      "run",
+      "--offline",
+      "--locked"
+    ]
+  },
+  "created_by": "ANTIGRAVITY",
+  "created_unix": 1797237125
+}
