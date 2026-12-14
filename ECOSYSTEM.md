@@ -3,11 +3,12 @@
 This page is kept here, in Susi Tools, for both repositories of the Susi AI OS
 ecosystem; Susi points to it.
 
-## Two repositories
+## Three live repositories
 
 | Name | Repository | What it is | Licence | Public |
 |---|---|---|---|---|
 | **Susi** | `susi` | The commercial AI OS product: **Susi Buddy Free (`$0`)** as the single cross-platform flagship app plus paid licensed Walls installed in-app via Marketplace, built on dynamic embedded-brain Lego DSL Bricks & Walls (`Goals -> Bricks -> Walls -> Approval-Verified Results`). It is the primary. | Proprietary | No |
+| **Susi Buddy** | `susi-buddy` | The public flagship showcase, immutable signed 6-OS release hub, developer package-manager manifests (`Scoop`, `WinGet`, phased `Homebrew`), and open `susi.user-dsl/v1` starter recipe gallery (`github.com/intellibitz/susi-buddy`, `gitlab.com/intellibitz/susi-buddy`). Carries **zero runtime source code**. | Apache-2.0 (docs, schemas, recipes, manifests) + Trademark Reservation; release binaries governed by `https://susi.thevar.cc/terms` | Yes |
 | **Susi Tools** | `susi-tools` | Everything used only while developing, testing and releasing Susi. None of it ships inside a production program. | Apache-2.0 | Yes |
 
 **Susi Core** (`susi-core`), the public library repository, was retired on
@@ -32,14 +33,21 @@ history, and its README names the last commit holding it.
   and each repository's source of truth is a private Cloudflare Artifacts
   repository, so agents work from any machine. GitHub and GitLab are
   storage and branding only: Susi's private backups and the public copies of
-  Susi Tools (`github.com/intellibitz/susi-tools`,
-  `gitlab.com/intellibitz/susi-tools`). Every ship pushes them in the
-  background; nothing is fetched from them. Public copies carry `main`
-  (pushed by every ship) and signed release tags (published by hand) only,
-  and every push of a public repository passes the firewall Susi keeps.
+  Susi Buddy (`github.com/intellibitz/susi-buddy`,
+  `gitlab.com/intellibitz/susi-buddy`) and Susi Tools
+  (`github.com/intellibitz/susi-tools`, `gitlab.com/intellibitz/susi-tools`).
+  Every ship pushes them in the background; nothing is fetched from them.
+  Public copies carry `main` and signed release tags only, and every push of a
+  public repository passes the firewall Susi keeps (which additionally blocks
+  all runtime source-code files, binaries, keys, and GitHub Actions in
+  `susi-buddy`).
 - **Published one way.** No outside pull request, patch or commit is merged.
-  Anyone may fork Susi Tools under Apache-2.0, which grants rights to the
-  code, not to the Susi name or marks.
+  Community users may submit free `susi.user-dsl/v1` recipes, bug reports, and
+  ideas via GitHub Issues & Discussions on `intellibitz/susi-buddy`, which are
+  validated locally and published one-way from Cloudflare. Anyone may fork
+  Susi Tools or Susi Buddy's open DSL recipes under Apache-2.0, which grants
+  rights to those files, not to the Susi, Susi Buddy, or IntelliBitz names or
+  marks.
 
 ## Where it stands (updated 2026-12-14)
 

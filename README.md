@@ -5,10 +5,15 @@ Susi Tools: the development tooling of the Susi AI OS ecosystem. Apache-2.0.
 Susi is the AI OS product: the private, licensed commercial apps (repository
 `susi`; agents' clones sit in folders named `susi`, with `susi-commercial-apps`
 still accepted as a fallback).
-It is the primary. Susi Tools (this repository, `susi-tools`, public,
-Apache-2.0) holds everything used only while developing, testing and releasing
-Susi; nothing here ships inside a production program. Susi Core, the public
-library repository, was retired on 2026-11-23.
+It is the primary. **Looking for Susi Buddy Free (`$0`) downloads, 6-OS
+installers, or the open `susi.user-dsl/v1` starter recipe gallery?** Visit the
+public flagship showcase repository at
+[`github.com/intellibitz/susi-buddy`](https://github.com/intellibitz/susi-buddy)
+(zero runtime source code; signed releases & Apache-2.0 DSL recipes). Susi Tools
+(this repository, `susi-tools`, public, Apache-2.0) holds everything used only
+while developing, testing and releasing Susi; nothing here ships inside a
+production program. Susi Core, the public library repository, was retired on
+2026-11-23.
 
 How the repositories fit together, and what is finished and what is not:
 [`ECOSYSTEM.md`](ECOSYSTEM.md). The page lives here, and Susi points to it. Work here follows Susi's contract (its `AGENTS.md`: the loop, the
