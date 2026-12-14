@@ -7,7 +7,7 @@ ecosystem; Susi points to it.
 
 | Name | Repository | What it is | Licence | Public |
 |---|---|---|---|---|
-| **Susi** | `susi` | The product: secure autonomy for a company's AI agents (the agent vault first; more products follow), sold under licence. It is the primary. | Proprietary | No |
+| **Susi** | `susi` | The commercial AI OS product: **Susi Buddy Free (`$0`)** as the single cross-platform flagship app plus paid licensed Walls installed in-app via Marketplace, built on dynamic embedded-brain Lego DSL Bricks & Walls (`Goals -> Bricks -> Walls -> Approval-Verified Results`). It is the primary. | Proprietary | No |
 | **Susi Tools** | `susi-tools` | Everything used only while developing, testing and releasing Susi. None of it ships inside a production program. | Apache-2.0 | Yes |
 
 **Susi Core** (`susi-core`), the public library repository, was retired on
@@ -41,7 +41,7 @@ history, and its README names the last commit holding it.
   Anyone may fork Susi Tools under Apache-2.0, which grants rights to the
   code, not to the Susi name or marks.
 
-## Where it stands (2026-11-23)
+## Where it stands (updated 2026-12-14)
 
 Finished:
 
@@ -49,28 +49,24 @@ Finished:
   crates.io through the company's crate mirror. Susi's releases are made by
   Susi's own release program; Susi Tools has no release command.
 - Development is Linux-first and runs from the repositories on Cloudflare, so
-  no machine has to stay on; what still ties Susi to the laptop is in Susi's
-  `docs/infrastructure.md`. On Linux an agent's loop is sub-second (session
-  check, task start, commit, ship), Susi's whole suite takes about 6 seconds
-  and Susi Tools' under 1.
-
-Not finished, said plainly:
-
-- **The names.** Susi's program is still transitioning from `susi-commercial`
-  to `susi` in the rename window, on the CEO's word; Susi Tools checks `susi`
+  no machine has to stay on; what still ties Susi to a company host is in
+  Susi's `docs/infrastructure.md`.
+- **The names (done).** Susi's unified CLI is `susi` (with native app sibling
+  `susi-wall`) and its clone folder is `~/src/susi`; Susi Tools checks `susi`
   first and keeps `susi-commercial-apps` as a fallback for existing clones.
-- **One product sells so far.** Susi sells the agent vault; which bricks are
-  built to sell next is the CEO's to decide (Susi's `AGENTS.md`, "What Susi
-  sells").
-- **The Windows host has not moved yet.** On the laptop's Windows system the
-  earlier development program, built from source kept privately, still
-  answers the commands Susi Tools lacks, and one PowerShell script (a runner
-  for a checkout's suite under WSL2; `scripts/speed-report.ps1` was replaced
-  by the portable `susi-tools speed` command) serves that host; the Linux
-  hosts have no earlier program. They go when the agents on the Windows host
-  no longer use them.
-- **Speed.** Nothing an agent waits on may take more than 10 seconds, warm;
-  nothing measured on Linux is over the line (Susi's `docs/speed.md`).
-- **The latest compiler.** Susi uses Rust 1.99.0; its Windows start-up code is
-  checked only against it and must be re-checked before the compiler moves.
-  Susi Tools names no compiler version.
+- **The Windows host (done).** Windows runs standalone `susi-tools 0.2` and
+  `local-harvest` natively alongside Linux, with `susi-tools-legacy` retired
+  since 2026-12-01 and `susi-tools speed` replacing the earlier PowerShell
+  report script.
+- **Speed lines (per OS, non-negotiable).** Warm `susi-tools gates` runs
+  within **`<= 30 s` on Linux and macOS** and **`<= 200 s` on Windows** (and
+  `susi-tools` own suite runs in under 1 s; Susi's `docs/speed.md`).
+
+Ongoing:
+
+- **Cross-platform distribution & Marketplace rollout.** **Susi Buddy Free
+  (`$0`)** is the single free flagship app across Windows, Linux, macOS,
+  Android, iOS, and Web; paid licensed Walls stay staged in `testing` under the
+  Wall Lifecycle Gatekeeper until promoted live (Susi's `AGENTS.md`).
+- **Compiler cadence.** Susi tracks current stable Rust and qualifies platform
+  boundaries before moving toolchains; Susi Tools names no compiler version.
