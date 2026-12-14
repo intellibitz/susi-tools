@@ -242,6 +242,28 @@ pub fn words(line: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// Validate a task identifier (`T-<TOKEN>-<DIGITS>`), blocking path traversal (`..`, `/`, `\`).
+fn validate_task_id(id: &str) -> Result<(), String> {
+    let valid = id.strip_prefix("T-").is_some_and(|rest| {
+        let Some((who, num)) = rest.rsplit_once('-') else {
+            return false;
+        };
+        !who.is_empty()
+            && who
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            && !num.is_empty()
+            && num.bytes().all(|b| b.is_ascii_digit())
+    });
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "invalid task id {id:?}: expected T-<AGENT>-<N> with no path separators"
+        ))
+    }
+}
+
 /// Acceptance runs on whoever closes the task, so it is `cargo …` or a script of the repository.
 fn safe_accept(cmd: &[String]) -> Result<(), String> {
     let Some(program) = cmd.first() else {
@@ -249,9 +271,12 @@ fn safe_accept(cmd: &[String]) -> Result<(), String> {
     };
     let script = program.strip_prefix("scripts/").is_some_and(|rest| {
         !rest.is_empty()
+            && !rest.contains('\\')
+            && !rest.contains('\0')
+            && !rest.bytes().any(|b| b < 0x20)
             && rest
                 .split('/')
-                .all(|p| !p.is_empty() && p != "." && p != "..")
+                .all(|p| !p.is_empty() && p != "." && p != ".." && !p.contains(':'))
     });
     if program == "cargo" || script {
         Ok(())
@@ -272,9 +297,8 @@ fn title_key(title: &str) -> String {
 }
 
 /// The open task `token`'s agent made with the title `title`, in this checkout or at origin's
-/// `main` as last fetched (Board 7099: one agent registering one title twice left two open
-/// copies, and every agent paid for the wrong one from `tasks next`). Another agent's task of the
-/// same title is not one.
+/// `main` as last fetched (so one agent cannot register the same title twice). Another agent's
+/// task of the same title is not one.
 fn duplicate(repo: &Repo, token: &str, title: &str) -> Result<Option<String>, String> {
     let wanted = title_key(title);
     let mut places = vec!["HEAD".to_owned()];
@@ -312,6 +336,17 @@ pub fn add(repo: &Repo, new: &NewTask<'_>) -> Result<(String, std::path::PathBuf
     }
     if new.scope.is_empty() {
         return Err("name the paths the task may change: --scope <path> (repeatable)".into());
+    }
+    for s in new.scope {
+        if s.is_empty()
+            || s.starts_with('/')
+            || s.starts_with('\\')
+            || s.contains('\\')
+            || s.contains('\0')
+            || s.split('/').any(|p| p == "..")
+        {
+            return Err(format!("invalid scope path {s:?}"));
+        }
     }
     let for_agent = if new.for_agent.is_empty() {
         String::new()
@@ -376,6 +411,7 @@ pub fn add(repo: &Repo, new: &NewTask<'_>) -> Result<(String, std::path::PathBuf
 /// Run a task's acceptance in the checkout; only if it passes, commit the removal of its
 /// record. The commit is the close: history keeps the record and the command that passed.
 pub fn close(repo: &Repo, id: &str) -> Result<String, String> {
+    validate_task_id(id)?;
     let work = repo.work_tree()?.to_path_buf();
     let rel = format!("{TASKS_DIR}{id}.json");
     let dirty = repo.read(&["status", "--porcelain", "--untracked-files=no"])?;
@@ -389,6 +425,22 @@ pub fn close(repo: &Repo, id: &str) -> Result<String, String> {
     let record = json::parse(&text).map_err(|e| format!("{rel} is not JSON: {e}"))?;
     let cmd = accept_cmd(&record);
     safe_accept(&cmd)?;
+    if cmd[0].starts_with("scripts/") {
+        let scripts_root = work
+            .join("scripts")
+            .canonicalize()
+            .map_err(|e| format!("cannot resolve scripts directory: {e}"))?;
+        let target_script = work
+            .join(&cmd[0])
+            .canonicalize()
+            .map_err(|e| format!("cannot resolve {}: {e}", cmd[0]))?;
+        if !target_script.starts_with(&scripts_root) {
+            return Err(format!(
+                "refused acceptance script {} outside repository scripts/",
+                cmd[0]
+            ));
+        }
+    }
     eprintln!("susi-tools: running {id}'s acceptance: {}", cmd.join(" "));
     let status = std::process::Command::new(&cmd[0])
         .args(&cmd[1..])
@@ -418,6 +470,7 @@ pub fn close(repo: &Repo, id: &str) -> Result<String, String> {
 /// it, or, for a task of Susi's queue worked on in Susi Tools, on Susi's `main` (`board`). With
 /// the record, the name of the repository whose queue holds it.
 pub fn find(repo: &Repo, board: Option<&Repo>, id: &str) -> Result<(Json, String), String> {
+    validate_task_id(id)?;
     let rel = format!("{TASKS_DIR}{id}.json");
     let parse = |text: &str| json::parse(text).map_err(|e| format!("{rel} is not JSON: {e}"));
     if let Ok(text) = std::fs::read_to_string(repo.work_tree()?.join(&rel)) {
@@ -531,9 +584,8 @@ pub fn brief(record: &Json, repository: &str, vision: Option<&str>) -> String {
 4. Make the check pass, changing only those paths; commit small, each message ending with the
    trailer `Task: {id}`.
 5. Run the gates, inside the warm line: in Susi, the command AGENTS.md gives (\"Working
-   here\", step 6, with its five --target flags); in Susi Tools, `susi-tools gates` alone (it is
-   built for Linux only). Then `susi-tools ship`, and read what it prints for you; when main has
-   moved, merge it, test, ship again.
+   here\", step 6, with its --target flags); in Susi Tools, `susi-tools gates`. Then `susi-tools
+   ship`, and read what it prints for you; when main has moved, merge it, test, ship again.
 6. `susi-tools tasks finish {id}`, then remove your worktree.
 7. Report: what you built, the commits, the check's tests, the gates' time, and anything not done.
 "
@@ -543,7 +595,7 @@ pub fn brief(record: &Json, repository: &str, vision: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::words;
+    use super::{safe_accept, validate_task_id, words};
 
     fn owned(list: &[&str]) -> Result<Vec<String>, String> {
         Ok(list.iter().map(|w| (*w).to_owned()).collect())
@@ -571,5 +623,18 @@ mod tests {
         assert_eq!(words(""), owned(&[]));
         assert!(words("cargo 'open").is_err_and(|e| e.contains("unclosed '")));
         assert!(words("cargo \"open").is_err_and(|e| e.contains("unclosed \"")));
+    }
+
+    #[test]
+    fn safe_accept_and_task_id_block_traversal_and_windows_backslashes() {
+        assert!(safe_accept(&["cargo".into(), "test".into()]).is_ok());
+        assert!(safe_accept(&["scripts/check.sh".into()]).is_ok());
+        assert!(safe_accept(&[r"scripts/..\..\Windows\System32\cmd.exe".into()]).is_err());
+        assert!(safe_accept(&["scripts/a/../b".into()]).is_err());
+        assert!(safe_accept(&["scripts/C:evil.bat".into()]).is_err());
+        assert!(validate_task_id("T-ANTIGRAVITY-13").is_ok());
+        assert!(validate_task_id("../../evil").is_err());
+        assert!(validate_task_id(r"T-A-1\..\..\x").is_err());
+        assert!(validate_task_id("not-a-task").is_err());
     }
 }

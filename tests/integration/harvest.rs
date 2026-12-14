@@ -354,8 +354,7 @@ fn a_removed_harvest_is_retired_with_its_commit_and_date() {
         text(&out)
     );
     assert!(!text(&out).contains("shallow"), "{}", text(&out));
-    // A shallow clone (every fresh clone of Susi from Cloudflare, whose copy starts at 17339d28)
-    // lacks the removing commit: the record is taken as recorded there, and the summary says so.
+    // A shallow clone lacks the removing commit: the record is taken as recorded there, and the summary says so.
     let shallow = Repo {
         root: repo.root.with_extension("shallow"),
     };

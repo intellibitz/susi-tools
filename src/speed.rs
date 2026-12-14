@@ -33,16 +33,13 @@ pub const WINDOWS_LINE_SECONDS: f64 = 200.0;
 pub const WINDOWS_LINE_SECONDS: f64 = 30.0;
 
 /// The line the gates judge against: the host's own when it names one in
-/// `SUSI_GATES_LINE_SECONDS` (the rules' way of raising a limit, "with a reason": the company's
-/// Windows lander names 600 s there, measured 2026-12-03 - its suite is 171 s cold and 60 s warm,
-/// and its two Windows walks 33 s alone and 174 s beside the rest), and the 200 s Windows line
-/// (30 s elsewhere) otherwise.
+/// `SUSI_GATES_LINE_SECONDS` (finite positive seconds), or the platform default otherwise.
 #[must_use]
 pub fn line_seconds() -> f64 {
     std::env::var("SUSI_GATES_LINE_SECONDS")
         .ok()
         .and_then(|v| v.trim().parse::<f64>().ok())
-        .filter(|v| *v > 0.0)
+        .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or(WINDOWS_LINE_SECONDS)
 }
 
@@ -415,10 +412,22 @@ pub fn run(repo: &Repo, cfg: &Config<'_>) -> Result<Report, String> {
                 measure_workflow_check(&work, self_exe.as_deref(), cfg.agent),
             ]
         });
+        let panicked_row = |name: &str| Row {
+            operation: name.to_owned(),
+            command: vec!["internal".into()],
+            seconds: 0.0,
+            over_line: false,
+            ok: false,
+            exit_code: -1,
+            detail: Some("worker thread panicked".into()),
+        };
         (
             default_target.join().ok(),
-            customer.join().unwrap_or_default(),
-            rest.join().unwrap_or_default(),
+            customer
+                .join()
+                .unwrap_or_else(|_| vec![panicked_row("customer suite lane")]),
+            rest.join()
+                .unwrap_or_else(|_| vec![panicked_row("aux speed lane")]),
         )
     });
     if let Some((suite, clippy)) = default_target {
@@ -426,6 +435,15 @@ pub fn run(repo: &Repo, cfg: &Config<'_>) -> Result<Report, String> {
         warm.extend(customer);
         warm.push(clippy);
     } else {
+        warm.push(Row {
+            operation: "default target speed lane".to_owned(),
+            command: vec!["internal".into()],
+            seconds: 0.0,
+            over_line: false,
+            ok: false,
+            exit_code: -1,
+            detail: Some("worker thread panicked".into()),
+        });
         warm.extend(customer);
     }
     warm.extend(rest);
@@ -434,7 +452,6 @@ pub fn run(repo: &Repo, cfg: &Config<'_>) -> Result<Report, String> {
     let mut cold = Vec::new();
     if cfg.cold {
         let temp = TempTargetDir::create()?;
-        let _ = run_cargo(&work, &["clean"], Some(temp.path()));
         cold.push(measure_cargo(
             "cargo build --workspace --offline --locked (cold, after cargo clean)",
             &work,

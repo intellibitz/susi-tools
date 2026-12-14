@@ -82,19 +82,38 @@ pub fn spawn(repo: &Repo, remote: &str, head: &str) -> bool {
     }
 }
 
+fn reject_flag_arg(label: &str, value: &str) -> Result<(), String> {
+    if value.is_empty()
+        || value.starts_with('-')
+        || value.contains('\0')
+        || value.contains('\n')
+        || value.contains('\r')
+    {
+        return Err(format!("invalid {label} {value:?}"));
+    }
+    Ok(())
+}
+
 /// The detached half: the records from `remote`, then `head` and the records to each backup.
 pub fn push(repo: &Repo, remote: &str, head: &str) -> Result<(), String> {
+    reject_flag_arg("remote", remote)?;
+    reject_flag_arg("head", head)?;
     let carried = carried(crate::githook::is_public(repo));
     let fetched = if carried.is_empty() {
         Ok(String::new())
     } else {
-        let mut fetch = vec!["fetch", "--quiet", "--no-tags", remote];
+        let mut fetch = vec!["fetch", "--quiet", "--no-tags", "--", remote];
         fetch.extend(carried);
         repo.read(&fetch)
     };
     let main = format!("{head}:refs/heads/main");
     let mut failed = Vec::new();
     for url in urls(repo) {
+        if let Err(why) = reject_flag_arg("backup url", &url) {
+            println!("{} backup {url}: FAILED: {why}", crate::time::now_unix());
+            failed.push(url.clone());
+            continue;
+        }
         // The critical set first: `main`, the tags and the agents' and tasks' records. The Board
         // refs go separately: a backup whose Board history diverged (an item its push got before
         // the origin's moved) rejects them without failing the backup, because published history
@@ -109,7 +128,7 @@ pub fn push(repo: &Repo, remote: &str, head: &str) -> Result<(), String> {
             .copied()
             .filter(|spec| spec.starts_with("refs/board/"))
             .collect();
-        let mut args = vec!["push", "--quiet", url.as_str(), main.as_str()];
+        let mut args = vec!["push", "--quiet", "--", url.as_str(), main.as_str()];
         args.extend(&critical);
         let outcome = repo.read(&args);
         println!(
@@ -125,7 +144,7 @@ pub fn push(repo: &Repo, remote: &str, head: &str) -> Result<(), String> {
             continue;
         }
         if !board.is_empty() {
-            let mut board_args = vec!["push", "--quiet", url.as_str()];
+            let mut board_args = vec!["push", "--quiet", "--", url.as_str()];
             board_args.extend(&board);
             if let Err(why) = repo.read(&board_args) {
                 println!(

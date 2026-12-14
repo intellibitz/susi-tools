@@ -211,26 +211,19 @@ Board, tasks and claims); the rules below are this repository's own.
   calls by that name. `audit [--range <A..B>]` checks the ledger of harvested
   Apache-2.0 code against Git: each manifest's upstream blobs and evidence,
   the Apache-2.0 4(a) to 4(d) notices, the retired records and the `Harvest:`
-  citations of the range. In a shallow clone (every fresh clone of Susi from
-  Cloudflare, whose copy starts at `17339d28`, such as a lander's) a retired
+  citations of the range. In a shallow clone, a retired
   record or correction naming a commit beyond its history is taken as recorded,
   and the summary says how many; a clone with the whole history checks them
-  all (T-CLAUDE-10). `notices [--check]` writes the `THIRD_PARTY_NOTICES`
+  all. `notices [--check]` writes the `THIRD_PARTY_NOTICES`
   the audit expects, or with `--check` only says whether it is current. It
   keeps one `git cat-file --batch` running and walks cached trees instead of
-  starting a process per question: on Susi's ledger it took 0.8 s warm with 12
-  git processes (2026-11-22). Its other commands go to the earlier program
+  starting a process per question. Its other commands go to the earlier program
   where it is installed as `local-harvest-legacy` (the Windows host); elsewhere
   they are refused.
-- **Tests:** 75, on made-up repositories and records only, beside the code
+- **Tests:** unit and integration tests on synthetic repositories and records only, beside the code
   they test. Run them before every ship with `cargo nextest run --offline
   --locked`, then `cargo fmt --all --check` and `cargo clippy --all-targets
-  --offline --locked -- -D warnings`: the suite takes about 1.2 s warm on the
-  laptop's CachyOS system (2026-11-23). On Windows it takes about 40 s
-  (2026-11-22), because each write test drives the real commands end to end
-  and Windows starts processes almost one at a time; run it there too before
-  installing a new build on a Windows host, since code that behaves
-  differently on Windows runs only its Linux branch on Linux. Build with
+  --offline --locked -- -D warnings`. Build with
   `cargo build --release --offline`.
 - **One PowerShell script, for the Windows host.**
   [`scripts/linux-suite.ps1`](scripts/linux-suite.ps1) runs a checkout's whole

@@ -102,14 +102,14 @@ $steps = @(
     'IFS=$''\n''',
     "src=`$(wslpath -a -u $windowsPath) || exit 2",
     "home=`$HOME/susi-tools-linux/$agentSeg",
-    'copy=$home/checkout',
-    'rm -rf $copy && mkdir -p $copy || exit 2',
-    'tr -d ''\r'' | (cd $src && tar -cf - -T -) | (cd $copy && tar -xf -) || { echo cannot copy the checkout from $src; exit 2; }',
-    'cd $copy || exit 2',
-    'export RUSTC_WRAPPER= CARGO_BUILD_RUSTC_WRAPPER= CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=$home/target',
+    'copy="$home/checkout"',
+    'rm -rf -- "$copy" && mkdir -p -- "$copy" || exit 2',
+    'tr -d ''\r'' | (cd -- "$src" && tar --verbatim-files-from -cf - -T -) | (cd -- "$copy" && tar -xf -) || { echo "cannot copy the checkout from $src"; exit 2; }',
+    'cd -- "$copy" || exit 2',
+    'export RUSTC_WRAPPER= CARGO_BUILD_RUSTC_WRAPPER= CARGO_NET_OFFLINE=true CARGO_TARGET_DIR="$home/target"',
     'command -v cargo >/dev/null || { echo no cargo in this WSL distribution; exit 2; }',
     'if command -v cargo-nextest >/dev/null; then suite=nextest_run; else suite=test; fi',
-    'echo ''  linux-suite, in WSL: suite of'' $src, copied to $copy, on $(uname -sr): cargo ${suite/_/ } --offline --locked',
+    'echo ''  linux-suite, in WSL: suite of'' "$src", copied to "$copy", on "$(uname -sr)": cargo ${suite/_/ } --offline --locked',
     'if [ $suite = test ]; then cargo test --offline --locked </dev/null || exit $?; else cargo nextest run --offline --locked </dev/null || exit $?; fi'
 )
 if ($Lint) {

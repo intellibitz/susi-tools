@@ -251,10 +251,13 @@ impl Git {
             .flush()
             .map_err(|e| format!("cannot ask git cat-file: {e}"))?;
         let mut header = String::new();
-        batch
+        let n = batch
             .output
             .read_line(&mut header)
             .map_err(|e| format!("cannot read git cat-file: {e}"))?;
+        if n == 0 {
+            return Err("git cat-file exited unexpectedly".into());
+        }
         let parts: Vec<&str> = header.trim_end().split(' ').collect();
         if parts.len() != 3 || !is_hex_oid(parts[0]) {
             // `<query> missing`, `<query> ambiguous`, or a query git could not parse.
@@ -384,9 +387,8 @@ impl Git {
         Ok(self.ancestors.get().is_some_and(|s| s.contains(commit)))
     }
 
-    /// Whether `commit` lies beyond this clone's history: a shallow clone (every fresh clone of
-    /// Susi from Cloudflare Artifacts, whose copy starts at 17339d28) that lacks it, or holds it
-    /// only at its boundary, without its parent. Always false in a clone with its whole history.
+    /// Whether `commit` lies beyond this clone's history: a shallow clone that lacks it, or holds
+    /// it only at its boundary, without its parent. Always false in a clone with its whole history.
     fn beyond_history(&self, commit: &str) -> Result<bool> {
         if self.shallow.get().is_none() {
             let shallow = String::from_utf8_lossy(
@@ -1784,10 +1786,7 @@ fn audit_history(
     let Some(range) = range else {
         return Ok(citations);
     };
-    let known: BTreeSet<String> = json_files(&git.root, MANIFEST_DIR)?
-        .into_iter()
-        .map(|(name, _)| name.trim_end_matches(".json").to_owned())
-        .collect();
+    let known: BTreeSet<String> = live.iter().map(|m| m.id.clone()).collect();
     for (commit, ids) in git.harvest_trailers(range)? {
         citations.commits += 1;
         for id in &ids {
@@ -1908,6 +1907,14 @@ pub fn run_notices(cwd: &Path, args: &[String]) -> Result<Report> {
                 ok: true,
                 text: format!("{NOTICES_FILE} unchanged"),
             });
+        }
+        if path
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Err(format!(
+                "refusing to write {NOTICES_FILE} through a symlink"
+            ));
         }
         fs::write(&path, expected.as_bytes())
             .map_err(|e| format!("cannot write {NOTICES_FILE}: {e}"))?;

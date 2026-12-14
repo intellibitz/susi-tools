@@ -149,10 +149,7 @@ fn pre_commit(repo: &Repo, policy: &Policy) -> Result<(), Stop> {
     if !merging {
         hooks::fresh(repo, "origin")?;
     }
-    if merging {
-        return Ok(());
-    }
-    if policy.isolation {
+    if !merging && policy.isolation {
         isolation(repo)?;
     }
     let staged = staged_files(repo)?;
@@ -176,6 +173,8 @@ fn pre_commit(repo: &Repo, policy: &Policy) -> Result<(), Stop> {
         }
     }
     let diff = repo.read(&[
+        "-c",
+        "core.quotepath=off",
         "diff",
         "--cached",
         "-U0",
@@ -184,6 +183,9 @@ fn pre_commit(repo: &Repo, policy: &Policy) -> Result<(), Stop> {
         "--diff-filter=ACMR",
     ])?;
     check_added_lines(&added_lines(&diff), &policy.token_prefixes, &mut refusals);
+    if merging {
+        return refusals.finish();
+    }
     if staged
         .iter()
         .any(|f| f.path == "CLAUDE.md" || f.path == "GEMINI.md")
@@ -251,6 +253,7 @@ fn added_lines(diff: &str) -> Vec<(&str, &str)> {
             file = path.strip_prefix("b/").unwrap_or(path);
             skip = file.starts_with("vendor/")
                 || file.contains("/vendor/")
+                || file.starts_with("tests/fixtures/")
                 || file.contains("/tests/fixtures/");
         } else if let Some(text) = line.strip_prefix('+') {
             if !skip {
@@ -298,7 +301,7 @@ pub fn secret_shaped(line: &str, token_prefixes: &[String]) -> bool {
                 && word.bytes().all(|b| b.is_ascii_uppercase())
                 && after == "PRIVATE KEY-----"
         });
-        if rest == "PRIVATE KEY-----" || typed {
+        if rest == "PRIVATE KEY-----" || rest == "PGP PRIVATE KEY BLOCK-----" || typed {
             return true;
         }
     }
@@ -308,11 +311,22 @@ pub fn secret_shaped(line: &str, token_prefixes: &[String]) -> bool {
     let licence = token_prefixes
         .iter()
         .any(|prefix| run_after_sep(line, prefix, token, 40));
+    let id_token = |c: char| alnum(c) || c == '_' || c == '-';
     licence
         || run_after(line, "ghp_", alnum, 36)
+        || run_after(line, "gho_", alnum, 36)
+        || run_after(line, "ghs_", alnum, 36)
+        || run_after(line, "ghu_", alnum, 36)
+        || run_after(line, "glpat-", id_token, 20)
         || run_after(line, "github_pat_", |c| alnum(c) || c == '_', 40)
-        || run_after(line, "sk-ant-", |c| alnum(c) || c == '_' || c == '-', 30)
+        || run_after(line, "sk-ant-", id_token, 30)
+        || run_after(line, "sk-proj-", id_token, 30)
+        || run_after(line, "xoxb-", id_token, 24)
+        || run_after(line, "AIza", id_token, 30)
         || run_after(line, "AKIA", upper_digit, 16)
+        || run_after_sep(line, "SUSI-ADMIN-v1", token, 40)
+        || run_after_sep(line, "SUSI-ACCT-v1", token, 40)
+        || run_after_sep(line, "SUSI-RTOK-v1", token, 40)
 }
 
 /// Whether `prefix` followed by `.` or `:` appears in `line`, followed by at least `min`
@@ -705,12 +719,21 @@ fn commit_msg(repo: &Repo, message: &str) -> Result<(), Stop> {
         }
         if let Some(claim) = claim {
             let owner = crate::agent::token(&claim.agent).ok();
-            if let (Some(owner), Some(me)) = (&owner, &me) {
-                if owner != me {
-                    return Err(Stop::Refused(format!(
-                        "❌ {id} is claimed by {}, not by you ({me}): ask on the Board, or work on a task of your own.",
-                        claim.agent
-                    )));
+            if let Some(owner) = &owner {
+                match &me {
+                    Some(me) if owner != me => {
+                        return Err(Stop::Refused(format!(
+                            "❌ {id} is claimed by {}, not by you ({me}): ask on the Board, or work on a task of your own.",
+                            claim.agent
+                        )));
+                    }
+                    None if claim.live(crate::time::now_unix()) => {
+                        return Err(Stop::Refused(format!(
+                            "❌ {id} is claimed by {}: set SUSI_AGENT (or git config susi.agent) to prove you own the claim.",
+                            claim.agent
+                        )));
+                    }
+                    _ => {}
                 }
             }
             scope(id, &claim.scopes, &staged)?;
@@ -718,6 +741,8 @@ fn commit_msg(repo: &Repo, message: &str) -> Result<(), Stop> {
     }
     if let Some(me) = &me {
         others_claims(&claims, work, me, &tasks, &staged)?;
+    } else if !claims.is_empty() {
+        others_claims(&claims, work, "", &tasks, &staged)?;
     }
     hooks::reuse(work, &tasks)
 }
@@ -757,7 +782,7 @@ fn within_scope(path: &str, scope: &str) -> bool {
 
 /// No staged file lies inside a live claim another agent holds on another open task: a task
 /// recorded here but not claimed (its claim refused for that overlap) otherwise had nothing to
-/// keep its commit off their paths (cloud-claude's 186ccc85, inside cloud-antigravity's claim).
+/// keep its commit off another agent's claimed paths.
 fn others_claims(
     claims: &HashMap<String, crate::claims::Claim>,
     work: &std::path::Path,
@@ -892,12 +917,33 @@ fn pre_push(repo: &Repo, records: &str) -> Result<(), Stop> {
     Ok(())
 }
 
-/// Whether the checkout is one of the public repositories (`.susi-repo-role`: `public-…`).
+/// Whether the repository is one of the public repositories (`.susi-repo-role`: `public-…`).
+/// Checks Git object history (`HEAD`, `refs/heads/main`, `refs/remotes/origin/main`) in addition
+/// to the working tree and `susi.publicFirewall` config so bare clones or uncommitted working-tree
+/// deletions cannot silently bypass the public firewall or public backup isolation.
 pub fn is_public(repo: &Repo) -> bool {
-    repo.work_tree()
+    let wt_public = repo
+        .work_tree()
         .ok()
         .and_then(crate::home::role)
-        .is_some_and(|role| role.starts_with("public-"))
+        .is_some_and(|role| role.starts_with("public-"));
+    if wt_public {
+        return true;
+    }
+    for spec in [
+        "HEAD:.susi-repo-role",
+        "refs/heads/main:.susi-repo-role",
+        "refs/remotes/origin/main:.susi-repo-role",
+    ] {
+        if repo
+            .try_read(&["cat-file", "blob", spec])
+            .is_some_and(|role| role.trim().starts_with("public-"))
+        {
+            return true;
+        }
+    }
+    repo.try_read(&["config", "--get", "susi.publicFirewall"])
+        .is_some_and(|s| !s.trim().is_empty())
 }
 
 /// A public repository (Susi Tools) is pushed only through its firewall, which keeps
@@ -912,6 +958,15 @@ fn public_firewall(repo: &Repo, records: &str) -> Result<(), String> {
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .ok_or("a public repository is pushed only through its firewall: name the one Susi keeps with `git config susi.publicFirewall <path>`")?;
+    if script.starts_with('-')
+        || script.contains('\0')
+        || script.contains('\n')
+        || script.contains('\r')
+    {
+        return Err(format!(
+            "invalid susi.publicFirewall script path {script:?}"
+        ));
+    }
     let input: String = records
         .lines()
         .filter_map(|line| {
@@ -923,7 +978,7 @@ fn public_firewall(repo: &Repo, records: &str) -> Result<(), String> {
         })
         .collect();
     let mut command = std::process::Command::new("sh");
-    command.arg(&script);
+    command.arg("--").arg(&script);
     for (name, _) in std::env::vars_os() {
         if name
             .to_string_lossy()
@@ -942,13 +997,25 @@ fn public_firewall(repo: &Repo, records: &str) -> Result<(), String> {
     let mut child = command
         .spawn()
         .map_err(|e| format!("the firewall {script} did not run: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        use std::io::Write as _;
-        let _ = stdin.write_all(input.as_bytes());
-    }
-    let out = child
-        .wait_with_output()
+    let stdin = child.stdin.take();
+    let write_res = std::thread::scope(|s| {
+        let writer = stdin.map(|mut pipe| {
+            let bytes = input.as_bytes();
+            s.spawn(move || {
+                use std::io::Write as _;
+                pipe.write_all(bytes)
+            })
+        });
+        let out = child.wait_with_output();
+        let written = writer.map(|h| h.join());
+        (out, written)
+    });
+    let out = write_res
+        .0
         .map_err(|e| format!("the firewall {script} did not finish: {e}"))?;
+    if let Some(Err(_)) = write_res.1 {
+        return Err(format!("the firewall {script} input writer panicked"));
+    }
     if out.status.success() {
         Ok(())
     } else {

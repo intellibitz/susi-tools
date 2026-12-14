@@ -313,10 +313,9 @@ fn build_plan(work: &Path, targets: &[String]) -> Result<Plan, String> {
         plan.cross_steps.push(walks_step());
     }
     // A workspace of its own inside the checkout is gated by itself when a change touches it, or
-    // touches a package it depends on by path (Susi Wall links every brick, T-CLAUDE-454).
-    for apart in touched
-        .as_deref()
-        .map(|files| {
+    // touches a package it depends on by path (or whenever the merge base cannot be resolved).
+    for apart in match touched.as_deref() {
+        Some(files) => {
             let mut all = workspaces_apart(work, files);
             all.extend(workspaces_depending(
                 work,
@@ -326,9 +325,9 @@ fn build_plan(work: &Path, targets: &[String]) -> Result<Plan, String> {
             all.sort();
             all.dedup();
             all
-        })
-        .unwrap_or_default()
-    {
+        }
+        None => tracked_workspaces_apart(work),
+    } {
         plan.cross_steps.extend(apart_steps(&base, &apart, targets));
     }
     Ok(plan)
@@ -484,7 +483,17 @@ fn run_lanes(work: &Path, lanes: &[Vec<Step>]) -> Vec<Gate> {
             .collect();
         handles
             .into_iter()
-            .flat_map(|h| h.join().unwrap_or_default())
+            .flat_map(|h| {
+                h.join().unwrap_or_else(|_| {
+                    vec![Gate {
+                        name: "gate worker thread".into(),
+                        command: "internal gate lane".into(),
+                        seconds: 0.0,
+                        ok: false,
+                        tail: "gate worker thread panicked".into(),
+                    }]
+                })
+            })
             .collect::<Vec<Gate>>()
     })
 }
@@ -525,24 +534,41 @@ fn format_args(packages: Option<&[String]>) -> Vec<String> {
     }
 }
 
-/// The files a change touches since its merge base with `origin/main`, staged, unstaged and
+/// The files a change touches since its merge base with the main ref, staged, unstaged and
 /// untracked; `None` when there is no such base.
 fn touched_files(work: &Path) -> Option<Vec<String>> {
     let repo = crate::git::Repo::open(work).ok()?;
-    let base = repo
-        .try_read(&["merge-base", "HEAD", "refs/remotes/origin/main"])?
-        .trim()
-        .to_owned();
-    if base.is_empty() {
-        return None;
-    }
+    let base = [
+        "refs/susi-tools/land/main",
+        "refs/susi-tools/remote/main",
+        "refs/remotes/origin/main",
+    ]
+    .into_iter()
+    .find_map(|cand| {
+        repo.try_read(&["merge-base", "HEAD", cand])
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    })?;
     let mut files: Vec<String> = repo
-        .try_read(&["diff", "--name-only", "--no-renames", &base])?
+        .try_read(&[
+            "-c",
+            "core.quotepath=off",
+            "diff",
+            "--name-only",
+            "--no-renames",
+            &base,
+        ])?
         .lines()
         .chain(
-            repo.try_read(&["ls-files", "--others", "--exclude-standard"])
-                .unwrap_or_default()
-                .lines(),
+            repo.try_read(&[
+                "-c",
+                "core.quotepath=off",
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+            ])
+            .unwrap_or_default()
+            .lines(),
         )
         .filter(|l| !l.is_empty())
         .map(str::to_owned)
@@ -1519,7 +1545,7 @@ mod tests {
 
     /// A workspace apart that links a brick by path is gated when the brick changes, through
     /// the packages it names and what they inherit from the main workspace; a change to docs
-    /// alone gates nothing apart (T-CLAUDE-454: Susi Wall broke on main from a brick's change).
+    /// alone gates nothing apart.
     #[test]
     fn a_workspace_apart_is_gated_when_a_brick_it_links_by_path_changes() {
         let dir = std::env::temp_dir().join(format!("susi-tools-apart-{}", std::process::id()));
@@ -1614,7 +1640,7 @@ mod tests {
     fn lanes_run_customer_native_clippy_after_its_tests() {
         let base = Path::new("/target");
         let customer = base.join("no-default-features");
-        let featured = vec!["susi-commercial".to_owned()];
+        let featured = vec!["demo-app".to_owned()];
         let targets = vec!["x86_64-pc-windows-msvc".to_owned()];
         let Plan {
             line_lanes: [tests, customer_lane, lints],
@@ -1715,7 +1741,7 @@ mod tests {
     #[test]
     fn each_suite_takes_the_repository_s_profile_for_it() {
         let base = Path::new("/target");
-        let featured = vec!["susi-commercial".to_owned()];
+        let featured = vec!["demo-app".to_owned()];
         let Plan {
             line_lanes: [tests, customer_lane, _],
             ..

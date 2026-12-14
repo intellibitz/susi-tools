@@ -667,7 +667,7 @@ fn run(args: &[String]) -> Result<(), Failure> {
                 ship::Shipped::Nothing(tip) => {
                     println!(
                         "nothing to ship: {remote}'s main ({}) already has it",
-                        &tip[..12]
+                        &tip[..tip.len().min(12)]
                     );
                     Ok(())
                 }
@@ -676,12 +676,10 @@ fn run(args: &[String]) -> Result<(), Failure> {
                     to,
                     tasks: shipped,
                 } => {
-                    println!(
-                        "shipped {} to {remote}'s main (was {})",
-                        &to[..12],
-                        &from[..12]
-                    );
-                    let title = format!("Shipped {} to main", &to[..12]);
+                    let to_short = &to[..to.len().min(12)];
+                    let from_short = &from[..from.len().min(12)];
+                    println!("shipped {to_short} to {remote}'s main (was {from_short})");
+                    let title = format!("Shipped {to_short} to main");
                     let mut body = format!("mode=fast_forward source={to} main={to}");
                     if !shipped.is_empty() {
                         body.push_str(&format!("\nTasks: {}", shipped.join(", ")));
@@ -717,15 +715,15 @@ fn run(args: &[String]) -> Result<(), Failure> {
                     commits,
                     wake,
                 } => {
+                    let to_short = &to[..to.len().min(12)];
+                    let main_short = &main[..main.len().min(12)];
                     println!(
-                        "shipped {} to {remote}'s {agent_ref} ({commits} commit(s) queued ahead of main {}) for a company host to gate and land",
-                        &to[..12],
-                        &main[..12]
+                        "shipped {to_short} to {remote}'s {agent_ref} ({commits} commit(s) queued ahead of main {main_short}) for a company host to gate and land",
                     );
                     if let Some(cmd) = wake {
                         println!("triggered lander wake ({cmd}) in the background");
                     }
-                    let title = format!("Land {} from {agent_ref}", &to[..12]);
+                    let title = format!("Land {to_short} from {agent_ref}");
                     let mut body = format!("mode=for_landing source={to} main={main}");
                     if !shipped.is_empty() {
                         body.push_str(&format!("\nTasks: {}", shipped.join(", ")));
@@ -786,10 +784,8 @@ fn run(args: &[String]) -> Result<(), Failure> {
                         tasks,
                         seconds,
                     } => {
-                        println!(
-                            "landed {} from {agent_ref} (gates {seconds:.1} s)",
-                            &tip[..12]
-                        );
+                        let tip_short = &tip[..tip.len().min(12)];
+                        println!("landed {tip_short} from {agent_ref} (gates {seconds:.1} s)");
                         let mut body = format!(
                             "mode=landed source={tip} main={tip}\nGates: {seconds:.1} s on {}",
                             agent::host()
@@ -799,7 +795,7 @@ fn run(args: &[String]) -> Result<(), Failure> {
                         }
                         (
                             "landed",
-                            format!("Landed {} from {agent_ref}", &tip[..12]),
+                            format!("Landed {tip_short} from {agent_ref}"),
                             body,
                             None,
                         )
@@ -810,10 +806,10 @@ fn run(args: &[String]) -> Result<(), Failure> {
                         failed,
                         seconds,
                     } => {
+                        let tip_short = &tip[..tip.len().min(12)];
                         let names: Vec<&str> = failed.iter().map(|(n, _)| n.as_str()).collect();
                         println!(
-                            "not landed {} from {agent_ref}: {} failed ({seconds:.1} s)",
-                            &tip[..12],
+                            "not landed {tip_short} from {agent_ref}: {} failed ({seconds:.1} s)",
                             names.join(", ")
                         );
                         let mut body = format!(
@@ -833,13 +829,10 @@ fn run(args: &[String]) -> Result<(), Failure> {
                         }
                         (
                             "answer",
-                            // The gate time goes in the answer, not only the console line: a
-                            // reader on the Board cannot otherwise tell a slow commit from a
-                            // busy host, and on 2026-11-25 the lander refused at 11.1 s while
-                            // succeeding at 44.5 s in the same log (Susi's docs/speed.md).
+                            // The gate time goes in the answer, not only the console line so a
+                            // reader on the Board can tell a slow commit from a busy host.
                             format!(
-                                "Not landed: {} from {agent_ref}, {} failed in {seconds:.1} s",
-                                &tip[..12],
+                                "Not landed: {tip_short} from {agent_ref}, {} failed in {seconds:.1} s",
                                 names.join(", ")
                             ),
                             body,
@@ -851,10 +844,11 @@ fn run(args: &[String]) -> Result<(), Failure> {
                         tip,
                         main,
                     } => {
-                        println!("not landed {} from {agent_ref}: main moved on", &tip[..12]);
+                        let tip_short = &tip[..tip.len().min(12)];
+                        println!("not landed {tip_short} from {agent_ref}: main moved on");
                         (
                             "answer",
-                            format!("Not landed: main moved past {} from {agent_ref}", &tip[..12]),
+                            format!("Not landed: main moved past {tip_short} from {agent_ref}"),
                             format!(
                                 "main is now {main}: merge it into your work (`git merge origin/main`), run the gates, ship again."
                             ),

@@ -197,25 +197,26 @@ pub fn claim(repo: &Repo, remote: &str, req: &Request<'_>) -> Result<Claim, Stri
     }
     let now = crate::time::now_unix();
     let mut state = State::read(repo, remote)?;
-    let own = tasks::open_records(repo, tasks::MAIN_SNAPSHOT)?;
-    let open = match req.queue {
-        Some(queue) if !own.iter().any(|t| t.id == req.task) => {
+    let mut all_open = tasks::open_records(repo, tasks::MAIN_SNAPSHOT)?;
+    if let Some(queue) = req.queue {
+        if queue.git_dir() != repo.git_dir() {
             tasks::fetch_main(queue, "origin")?;
-            let theirs = tasks::open_records(queue, tasks::MAIN_SNAPSHOT)?;
-            if theirs.iter().any(|t| t.id == req.task) {
-                theirs
-            } else {
-                own
+            for t in tasks::open_records(queue, tasks::MAIN_SNAPSHOT)? {
+                if !all_open.iter().any(|e| e.id == t.id) {
+                    all_open.push(t);
+                }
             }
         }
-        _ => own,
-    };
-    // A clone that ships for landing claims the task its own work records before it lands.
-    let open = if !open.iter().any(|t| t.id == req.task) && crate::ship::landing_mode(repo) {
-        tasks::open_records(repo, "HEAD")?
-    } else {
-        open
-    };
+    }
+    // A clone that ships for landing also sees open tasks recorded on HEAD before landing.
+    if crate::ship::landing_mode(repo) {
+        for t in tasks::open_records(repo, "HEAD")? {
+            if !all_open.iter().any(|e| e.id == t.id) {
+                all_open.push(t);
+            }
+        }
+    }
+    let open = all_open;
     let task = open.iter().find(|t| t.id == req.task).ok_or_else(|| {
         format!(
             "{} is not an open task on {remote}'s main, nor in Susi's queue",

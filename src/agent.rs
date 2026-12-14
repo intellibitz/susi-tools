@@ -272,9 +272,9 @@ mod tests {
             ("Gemini", "gemini", "GEMINI"),
             ("gemini-cli", "gemini", "GEMINI"),
             (
-                "cloud-antigravity-f9dc8tma",
-                "cloud-antigravity-f9dc8tma",
-                "CLOUDANTIGRAVITYF9DC8TMA",
+                "cloud-antigravity-demo1",
+                "cloud-antigravity-demo1",
+                "CLOUDANTIGRAVITYDEMO1",
             ),
             ("CLOUD-Claude-1", "cloud-claude-1", "CLOUDCLAUDE1"),
             ("cloud-codex", "cloud-codex", "CLOUDCODEX"),

@@ -165,28 +165,24 @@ pub fn root_refusal(foreign: Option<&(Root, String)>) -> Option<String> {
     ))
 }
 
-/// The user's home folder: `HOME`, else `USERPROFILE`, which is all Windows sets unless a
-/// Unix-style shell adds `HOME`. An empty value counts as unset.
+/// The user's home folder, delegated to `agent::home_dir` for one consistent resolution rule.
 pub fn user_home() -> Option<PathBuf> {
-    ["HOME", "USERPROFILE"]
-        .into_iter()
-        .filter_map(std::env::var_os)
-        .find(|home| !home.is_empty())
-        .map(PathBuf::from)
+    crate::agent::home_dir()
 }
 
 /// `~/susi-agents/<agent>`.
 fn default_root(agent: &str) -> Result<PathBuf, Stop> {
+    let normalized = crate::agent::normalize(agent).map_err(Stop::Usage)?;
     let home =
         user_home().ok_or_else(|| Stop::Usage("no HOME or USERPROFILE: name the folder".into()))?;
-    Ok(home.join("susi-agents").join(agent))
+    Ok(home.join("susi-agents").join(normalized))
 }
 
 /// Mark `dir` (made if missing) as the root of `agent`. Marking it again for the same agent
 /// changes nothing; a folder that is, or is inside, another agent's root is refused.
 pub fn init(dir: &Path, agent: &str, now: i64) -> Result<PathBuf, String> {
-    crate::agent::token(agent)?;
-    if let Some(why) = crate::agent::role(agent) {
+    let normalized = crate::agent::normalize(agent)?;
+    if let Some(why) = crate::agent::role(&normalized) {
         return Err(why);
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
@@ -194,7 +190,7 @@ pub fn init(dir: &Path, agent: &str, now: i64) -> Result<PathBuf, String> {
         .canonicalize()
         .map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
     if let Some(root) = find_root(&dir)? {
-        if root.dir == dir && same_agent(&root, agent) {
+        if root.dir == dir && same_agent(&root, &normalized) {
             return Ok(dir);
         }
         return Err(format!(
@@ -207,7 +203,7 @@ pub fn init(dir: &Path, agent: &str, now: i64) -> Result<PathBuf, String> {
     let body = format!(
         "{{\"schema\":{},\"agent\":{},\"aliases\":[],\"created_unix\":{now},\"dir\":{}}}\n",
         json::quote(MARKER_SCHEMA),
-        json::quote(agent),
+        json::quote(&normalized),
         json::quote(&dir.to_string_lossy())
     );
     std::fs::write(dir.join(MARKER), body)

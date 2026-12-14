@@ -336,19 +336,7 @@ fn exe_name(base: &str) -> String {
 }
 
 fn home_dir() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        std::env::var_os("USERPROFILE")
-            .or_else(|| std::env::var_os("HOME"))
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    }
-    #[cfg(not(windows))]
-    {
-        std::env::var_os("HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    }
+    crate::agent::home_dir()
 }
 
 fn cargo_home_bin(cargo_home: Option<&OsStr>, home: Option<&Path>) -> Option<PathBuf> {
@@ -392,18 +380,32 @@ pub(crate) fn should_bypass_shim(
     paths_equal(&first_dir, &shim_dir)
 }
 
+fn path_matches_canonical(entry: &Path, target: &Path, target_canonical: Option<&Path>) -> bool {
+    if let (Some(ct), Ok(ce)) = (target_canonical, std::fs::canonicalize(entry)) {
+        return ce == ct;
+    }
+    if cfg!(windows) {
+        entry
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&target.to_string_lossy())
+    } else {
+        entry == target
+    }
+}
+
 fn prepend_bin_to_path(bin_dir: &Path, existing: Option<&OsStr>) -> Option<OsString> {
     let Some(existing) = existing.filter(|v| !v.is_empty()) else {
         return Some(bin_dir.as_os_str().to_os_string());
     };
+    let bin_canon = std::fs::canonicalize(bin_dir).ok();
     let mut entries: Vec<PathBuf> = std::env::split_paths(existing).collect();
     if entries
         .first()
-        .is_some_and(|first| paths_equal(first, bin_dir))
+        .is_some_and(|first| path_matches_canonical(first, bin_dir, bin_canon.as_deref()))
     {
         return None;
     }
-    entries.retain(|entry| !paths_equal(entry, bin_dir));
+    entries.retain(|entry| !path_matches_canonical(entry, bin_dir, bin_canon.as_deref()));
     let mut updated = Vec::with_capacity(entries.len() + 1);
     updated.push(bin_dir.to_path_buf());
     updated.extend(entries);
@@ -468,14 +470,10 @@ fn resolve_via_rustup(work: &Path) -> Option<ToolchainBins> {
 fn resolve_for(work: &Path) -> Option<ToolchainBins> {
     let path = std::env::var_os("PATH");
     let cargo_home = std::env::var_os("CARGO_HOME");
-    let home = home_dir();
-    if !should_bypass_shim(path.as_deref(), cargo_home.as_deref(), home.as_deref()) {
-        return None;
-    }
     let key = CacheKey {
         work: work.to_path_buf(),
-        path,
-        cargo_home,
+        path: path.clone(),
+        cargo_home: cargo_home.clone(),
         rustup_home: std::env::var_os("RUSTUP_HOME"),
         rustup_toolchain: std::env::var_os("RUSTUP_TOOLCHAIN"),
     };
@@ -485,7 +483,12 @@ fn resolve_for(work: &Path) -> Option<ToolchainBins> {
             return found.clone();
         }
     }
-    let resolved = toolchain_from_env(work).or_else(|| resolve_via_rustup(work));
+    let home = home_dir();
+    let resolved = if should_bypass_shim(path.as_deref(), cargo_home.as_deref(), home.as_deref()) {
+        toolchain_from_env(work).or_else(|| resolve_via_rustup(work))
+    } else {
+        None
+    };
     if let Ok(mut guard) = cache.lock() {
         if guard.len() >= 32 {
             guard.clear();
@@ -600,24 +603,20 @@ mod tests {
         assert!(parse_sccache_basedirs("Base directories                (none)\n").is_empty());
         let parsed = parse_sccache_basedirs(
             "Cache location                  Local disk: \"C:/cache/sccache\"\n\
-             Base directories                c:/users/user/susi-agents/antigravity/susi-commercial-apps/, c:/users/user/susi-agents/antigravity/wt-1/\n",
+             Base directories                c:/example/agent/demo-repo/, c:/example/agent/wt-1/\n",
         );
         assert_eq!(parsed.len(), 2);
         assert!(sccache_basedirs_cover(
             &parsed,
-            Path::new(r"C:\Users\user\susi-agents\antigravity\wt-1"),
+            Path::new(r"C:\example\agent\wt-1"),
         ));
         assert!(!sccache_basedirs_cover(
             &parsed,
-            Path::new(r"C:\Users\user\susi-agents\antigravity\wt-2"),
+            Path::new(r"C:\example\agent\wt-2"),
         ));
 
-        let merged = merge_sccache_basedirs(
-            Path::new(r"C:\Users\user\susi-agents\antigravity\wt-2"),
-            &parsed,
-            None,
-        )
-        .unwrap();
+        let merged =
+            merge_sccache_basedirs(Path::new(r"C:\example\agent\wt-2"), &parsed, None).unwrap();
         assert_eq!(std::env::split_paths(&merged).count(), 3);
     }
 

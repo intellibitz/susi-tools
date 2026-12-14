@@ -187,7 +187,13 @@ pub fn ship(repo: &Repo, remote: &str, agent: &str) -> Result<Shipped, String> {
             .try_read(&["rev-list", "--count", &format!("{tip}..{head}")])
             .and_then(|s| s.trim().parse::<u64>().ok())
             .unwrap_or(1);
-        repo.read(&["push", "--quiet", remote, &format!("{head}:{agent_ref}")])?;
+        repo.read(&[
+            "push",
+            "--quiet",
+            "--",
+            remote,
+            &format!("{head}:{agent_ref}"),
+        ])?;
         let wake = spawn_land_wake(repo);
         return Ok(Shipped::ForLanding {
             main: tip,
@@ -202,6 +208,7 @@ pub fn ship(repo: &Repo, remote: &str, agent: &str) -> Result<Shipped, String> {
     repo.read(&[
         "push",
         "--quiet",
+        "--",
         remote,
         &format!("{head}:refs/heads/main"),
     ])?;
@@ -347,8 +354,8 @@ pub(crate) mod tests {
         assert_eq!(agent_ref("Claude").unwrap(), "refs/agents/claude");
         assert_eq!(agent_ref("Codex").unwrap(), "refs/agents/codex");
         assert_eq!(
-            agent_ref("cloud-antigravity-f9dc8tma").unwrap(),
-            "refs/agents/cloud-antigravity-f9dc8tma"
+            agent_ref("cloud-antigravity-demo1").unwrap(),
+            "refs/agents/cloud-antigravity-demo1"
         );
         assert!(agent_ref("lead").is_err());
     }

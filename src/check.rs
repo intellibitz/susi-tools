@@ -280,7 +280,11 @@ fn workflow_check_to(
         (ahead, behind)
     };
     if behind == 0 {
-        let _ = writeln!(out, "up to date with {remote}'s main ({})", &tip[..12]);
+        let _ = writeln!(
+            out,
+            "up to date with {remote}'s main ({})",
+            &tip[..tip.len().min(12)]
+        );
     } else {
         let dirty = !repo
             .read(&["status", "--porcelain", "--untracked-files=no"])?
@@ -291,7 +295,7 @@ fn workflow_check_to(
             let _ = writeln!(
                 out,
                 "fast-forwarded {behind} commit(s) to {remote}'s main ({})",
-                &tip[..12]
+                &tip[..tip.len().min(12)]
             );
         } else if dirty {
             let _ = writeln!(

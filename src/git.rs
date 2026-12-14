@@ -203,9 +203,15 @@ impl Repo {
         if prefixes.is_empty() {
             return Ok(Vec::new());
         }
-        let mut args = Vec::with_capacity(2 + prefixes.len());
+        for p in prefixes {
+            if p.starts_with('-') || p.contains('\0') {
+                return Err(format!("invalid ref prefix {p:?}"));
+            }
+        }
+        let mut args = Vec::with_capacity(3 + prefixes.len());
         args.push("for-each-ref");
         args.push("--format=%(refname) %(objectname)");
+        args.push("--");
         args.extend_from_slice(prefixes);
         let text = self.read(&args)?;
         Ok(pairs(&text))
@@ -217,7 +223,15 @@ impl Repo {
         remote: &str,
         patterns: &[&str],
     ) -> Result<Vec<(String, String)>, String> {
-        let mut args = vec!["ls-remote", remote];
+        if remote.is_empty() || remote.starts_with('-') || remote.contains('\0') {
+            return Err(format!("invalid remote {remote:?}"));
+        }
+        for p in patterns {
+            if p.starts_with('-') || p.contains('\0') {
+                return Err(format!("invalid ref pattern {p:?}"));
+            }
+        }
+        let mut args = vec!["ls-remote", "--", remote];
         args.extend_from_slice(patterns);
         let text = self.read(&args)?;
         Ok(text
@@ -257,14 +271,21 @@ impl Repo {
 
     /// Push every update at once or none of them, each guarded by its expected old value.
     pub fn push_atomic(&self, remote: &str, updates: &[Update]) -> Result<PushOutcome, String> {
+        if remote.is_empty() || remote.starts_with('-') || remote.contains('\0') {
+            return Err(format!("invalid remote {remote:?}"));
+        }
         let mut args: Vec<String> = vec!["push".into(), "--atomic".into(), "--porcelain".into()];
         for u in updates {
+            if u.refname.starts_with('-') || u.refname.contains('\0') {
+                return Err(format!("invalid refname {:?}", u.refname));
+            }
             args.push(format!(
                 "--force-with-lease={}:{}",
                 u.refname,
                 u.expect.as_deref().unwrap_or("")
             ));
         }
+        args.push("--".into());
         args.push(remote.to_owned());
         for u in updates {
             args.push(format!("{}:{}", u.new.as_deref().unwrap_or(""), u.refname));
@@ -305,6 +326,11 @@ impl Repo {
         if oids.is_empty() {
             return Ok(Vec::new());
         }
+        for oid in oids {
+            if oid.contains('\n') || oid.contains('\r') || oid.contains('\0') {
+                return Err(format!("invalid git object spec {oid:?}"));
+            }
+        }
         let mut child = self
             .command()
             .args(["cat-file", "--batch-check=%(objectsize)"])
@@ -320,6 +346,12 @@ impl Repo {
             .wait_with_output()
             .map_err(|e| format!("git cat-file: {e}"))?;
         let _ = writer.join();
+        if !out.status.success() {
+            return Err(format!(
+                "git cat-file --batch-check failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
         Ok(String::from_utf8_lossy(&out.stdout)
             .lines()
             .map(|line| line.trim().parse().unwrap_or(0))
@@ -332,6 +364,11 @@ impl Repo {
     pub fn object_types(&self, specs: &[String]) -> Result<Vec<Option<String>>, String> {
         if specs.is_empty() {
             return Ok(Vec::new());
+        }
+        for spec in specs {
+            if spec.contains('\n') || spec.contains('\r') || spec.contains('\0') {
+                return Err(format!("invalid git object spec {spec:?}"));
+            }
         }
         let mut child = self
             .command()
@@ -373,6 +410,11 @@ impl Repo {
         if oids.is_empty() {
             return Ok(Vec::new());
         }
+        for oid in oids {
+            if oid.contains('\n') || oid.contains('\r') || oid.contains('\0') {
+                return Err(format!("invalid git object spec {oid:?}"));
+            }
+        }
         let mut child = self
             .command()
             .args(["cat-file", "--batch"])
@@ -387,29 +429,41 @@ impl Repo {
         let stdout = child.stdout.take().ok_or("git cat-file has no output")?;
         let mut reader = BufReader::new(stdout);
         let mut found = Vec::with_capacity(oids.len());
-        for _ in oids {
-            let mut header = String::new();
-            reader
-                .read_line(&mut header)
-                .map_err(|e| format!("reading git cat-file: {e}"))?;
-            let fields: Vec<&str> = header.split_whitespace().collect();
-            if fields.len() == 2 && fields[1] == "missing" {
-                found.push(None);
-                continue;
+        let read_result: Result<(), String> = (|| {
+            for _ in oids {
+                let mut header = String::new();
+                let n = reader
+                    .read_line(&mut header)
+                    .map_err(|e| format!("reading git cat-file: {e}"))?;
+                if n == 0 {
+                    return Err("git cat-file closed output unexpectedly".into());
+                }
+                let trimmed = header.trim_end_matches(['\r', '\n']);
+                if trimmed.ends_with(" missing") || trimmed.ends_with(" ambiguous") {
+                    found.push(None);
+                    continue;
+                }
+                let fields: Vec<&str> = trimmed.split_whitespace().collect();
+                let size: usize = fields
+                    .get(2)
+                    .and_then(|size| size.parse().ok())
+                    .ok_or_else(|| format!("unexpected git cat-file header {header:?}"))?;
+                let mut body = vec![0u8; size + 1];
+                reader
+                    .read_exact(&mut body)
+                    .map_err(|e| format!("reading git cat-file: {e}"))?;
+                body.pop();
+                found.push(Some(body));
             }
-            let size: usize = fields
-                .get(2)
-                .and_then(|size| size.parse().ok())
-                .ok_or_else(|| format!("unexpected git cat-file header {header:?}"))?;
-            let mut body = vec![0u8; size + 1];
-            reader
-                .read_exact(&mut body)
-                .map_err(|e| format!("reading git cat-file: {e}"))?;
-            body.pop();
-            found.push(Some(body));
+            Ok(())
+        })();
+        if read_result.is_err() {
+            let _ = child.kill();
         }
+        drop(reader);
         let _ = writer.join();
         let status = child.wait().map_err(|e| format!("git cat-file: {e}"))?;
+        read_result?;
         if !status.success() {
             return Err("git cat-file failed".into());
         }
