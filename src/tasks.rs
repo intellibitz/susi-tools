@@ -584,8 +584,8 @@ pub fn brief(record: &Json, repository: &str, vision: Option<&str>) -> String {
 4. Make the check pass, changing only those paths; commit small, each message ending with the
    trailer `Task: {id}`.
 5. Run the gates, inside the warm line: in Susi, the command AGENTS.md gives (\"Working
-   here\", step 6, with its --target flags); in Susi Tools, `susi-tools gates`. Then `susi-tools
-   ship`, and read what it prints for you; when main has moved, merge it, test, ship again.
+   here\", step 6, with its --target flags); in Susi Tools, `susi-tools gates` alone. Then
+   `susi-tools ship`, and read what it prints for you; when main has moved, merge it, test, ship again.
 6. `susi-tools tasks finish {id}`, then remove your worktree.
 7. Report: what you built, the commits, the check's tests, the gates' time, and anything not done.
 "
