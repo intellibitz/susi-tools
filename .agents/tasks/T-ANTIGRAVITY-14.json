@@ -19,5 +19,6 @@
     ]
   },
   "created_by": "ANTIGRAVITY",
-  "created_unix": 1797252080
+  "created_unix": 1797252080,
+  "reuse": "Checked existing ECOSYSTEM.md and tests/integration/docs_commands.rs; updating ECOSYSTEM.md in place with zero new files."
 }
