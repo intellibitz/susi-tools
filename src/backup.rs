@@ -7,8 +7,26 @@
 //! completely"). Each backup's outcome is a line of `<git dir>/susi-backup.log`.
 
 use crate::git::Repo;
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::{Command, Stdio};
+
+/// Maximum `refs/board/*` refs sent in a single `git push` (keeps Windows argv well under 32 KB
+/// and avoids GitHub hanging up on tens of thousands of refs in one push).
+const BOARD_PUSH_CHUNK: usize = 200;
+
+/// Returns `ref:ref` specs for local `refs/board/*` entries absent from `remote`, never forcing
+/// or overwriting remote refs that already exist.
+fn missing_board_specs(local: &[(String, String)], remote: &[(String, String)]) -> Vec<String> {
+    let present: HashSet<&str> = remote.iter().map(|(name, _)| name.as_str()).collect();
+    let mut specs: Vec<String> = local
+        .iter()
+        .filter(|(name, _)| name.starts_with("refs/board/") && !present.contains(name.as_str()))
+        .map(|(name, _)| format!("{name}:{name}"))
+        .collect();
+    specs.sort();
+    specs
+}
 
 /// What a backup carries besides `main`: release tags, agents' published work, the Board and
 /// the finished task records. Claims are leases, mutable by design, and never copied.
@@ -144,14 +162,29 @@ pub fn push(repo: &Repo, remote: &str, head: &str) -> Result<(), String> {
             continue;
         }
         if !board.is_empty() {
-            let mut board_args = vec!["push", "--quiet", "--", url.as_str()];
-            board_args.extend(&board);
-            if let Err(why) = repo.read(&board_args) {
-                println!(
+            let result = (|| -> Result<usize, String> {
+                let local_board = repo.refs_under(&["refs/board/"])?;
+                let remote_board = repo.remote_refs(&url, &["refs/board/*"])?;
+                let missing = missing_board_specs(&local_board, &remote_board);
+                for chunk in missing.chunks(BOARD_PUSH_CHUNK) {
+                    let mut board_args = Vec::with_capacity(4 + chunk.len());
+                    board_args.extend(["push", "--quiet", "--", url.as_str()]);
+                    board_args.extend(chunk.iter().map(String::as_str));
+                    repo.read(&board_args)?;
+                }
+                Ok(missing.len())
+            })();
+            match result {
+                Ok(0) => {}
+                Ok(count) => println!(
+                    "{} backup {url}: pushed {count} new Board ref(s)",
+                    crate::time::now_unix()
+                ),
+                Err(why) => println!(
                     "{} backup {url}: the Board refs were not pushed (their history diverged; \
                      published history is never rewritten): {why}",
                     crate::time::now_unix()
-                );
+                ),
             }
         }
     }
@@ -180,5 +213,23 @@ mod tests {
         assert!(super::carried(false)
             .iter()
             .all(|spec| !spec.contains("claims")));
+    }
+
+    #[test]
+    fn missing_board_specs_skips_remote_and_non_board_refs() {
+        let local = vec![
+            ("refs/board/items/3".to_owned(), "aaa".to_owned()),
+            ("refs/board/items/1".to_owned(), "bbb".to_owned()),
+            ("refs/board/items/2".to_owned(), "ccc".to_owned()),
+            ("refs/heads/main".to_owned(), "ddd".to_owned()),
+        ];
+        let remote = vec![("refs/board/items/2".to_owned(), "eee".to_owned())];
+        assert_eq!(
+            super::missing_board_specs(&local, &remote),
+            vec![
+                "refs/board/items/1:refs/board/items/1".to_owned(),
+                "refs/board/items/3:refs/board/items/3".to_owned(),
+            ]
+        );
     }
 }
