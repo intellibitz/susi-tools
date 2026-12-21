@@ -1,0 +1,23 @@
+{
+  "id": "T-ANTIGRAVITY-17",
+  "title": "Push only missing refs/board/* in chunks during backup-push",
+  "goal": "",
+  "vision": "V-53",
+  "size": "s",
+  "deps": [],
+  "scope": [
+    "src/backup.rs"
+  ],
+  "read": [],
+  "accept": {
+    "cmd": [
+      "cargo",
+      "test",
+      "--offline",
+      "--locked",
+      "backup::tests"
+    ]
+  },
+  "created_by": "ANTIGRAVITY",
+  "created_unix": 1797865134
+}
