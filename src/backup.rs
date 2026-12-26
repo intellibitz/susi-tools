@@ -28,6 +28,71 @@ fn missing_board_specs(local: &[(String, String)], remote: &[(String, String)]) 
     specs
 }
 
+/// Plans fast-forward-only `refs/agents/*` pushes to a backup mirror.
+///
+/// Returns `(push_specs, skipped_diverged)` where:
+/// - New refs (absent on `remote`) and strict fast-forward updates (`is_ancestor(remote_oid, local_oid)`)
+///   go into `push_specs` (sorted, never forced).
+/// - Refs already equal on `remote` are omitted.
+/// - Diverged ephemeral agent refs (for instance, a cloud session that rebased on `origin` after
+///   an earlier staging tip reached a backup mirror) go into `skipped_diverged` instead of
+///   failing `main`/tags/Board backups or force-pushing published history.
+fn plan_agent_specs(
+    local: &[(String, String)],
+    remote: &[(String, String)],
+    mut is_ancestor: impl FnMut(&str, &str) -> bool,
+) -> (Vec<String>, Vec<String>) {
+    let remote_map: std::collections::HashMap<&str, &str> = remote
+        .iter()
+        .map(|(name, oid)| (name.as_str(), oid.as_str()))
+        .collect();
+    let mut push_specs = Vec::new();
+    let mut skipped = Vec::new();
+    for (name, local_oid) in local {
+        if !name.starts_with("refs/agents/") {
+            continue;
+        }
+        match remote_map.get(name.as_str()) {
+            None => push_specs.push(format!("{name}:{name}")),
+            Some(remote_oid) if *remote_oid == local_oid.as_str() => {}
+            Some(remote_oid) if is_ancestor(remote_oid, local_oid) => {
+                push_specs.push(format!("{name}:{name}"));
+            }
+            Some(_) => skipped.push(name.clone()),
+        }
+    }
+    push_specs.sort();
+    skipped.sort();
+    (push_specs, skipped)
+}
+
+/// Refspecs fetched from `origin` before pushing to backups. `refs/agents/*` uses a leading `+`
+/// on fetch so a clone refreshes its local copy of `origin`'s authoritative agent queues without
+/// ever force-pushing any remote.
+fn fetch_specs(carried: &[&str]) -> Vec<String> {
+    carried
+        .iter()
+        .map(|spec| {
+            if spec.starts_with("refs/agents/") {
+                format!("+{spec}")
+            } else {
+                (*spec).to_owned()
+            }
+        })
+        .collect()
+}
+
+/// Critical durable refspecs pushed atomically alongside `main` (`tags`, `closed`, `abandoned`).
+/// Ephemeral `refs/agents/*` and `refs/board/*` push separately so a diverged mirror ref never
+/// blocks `main` or release tags.
+fn critical_specs<'a>(carried: &[&'a str]) -> Vec<&'a str> {
+    carried
+        .iter()
+        .copied()
+        .filter(|spec| !spec.starts_with("refs/board/") && !spec.starts_with("refs/agents/"))
+        .collect()
+}
+
 /// What a backup carries besides `main`: release tags, agents' published work, the Board and
 /// the finished task records. Claims are leases, mutable by design, and never copied.
 const CARRIED: [&str; 5] = [
@@ -120,8 +185,9 @@ pub fn push(repo: &Repo, remote: &str, head: &str) -> Result<(), String> {
     let fetched = if carried.is_empty() {
         Ok(String::new())
     } else {
+        let specs = fetch_specs(carried);
         let mut fetch = vec!["fetch", "--quiet", "--no-tags", "--", remote];
-        fetch.extend(carried);
+        fetch.extend(specs.iter().map(String::as_str));
         repo.read(&fetch)
     };
     let main = format!("{head}:refs/heads/main");
@@ -132,20 +198,13 @@ pub fn push(repo: &Repo, remote: &str, head: &str) -> Result<(), String> {
             failed.push(url.clone());
             continue;
         }
-        // The critical set first: `main`, the tags and the agents' and tasks' records. The Board
-        // refs go separately: a backup whose Board history diverged (an item its push got before
-        // the origin's moved) rejects them without failing the backup, because published history
-        // is never rewritten to line them up.
-        let critical: Vec<&str> = carried
-            .iter()
-            .copied()
-            .filter(|spec| !spec.starts_with("refs/board/"))
-            .collect();
-        let board: Vec<&str> = carried
-            .iter()
-            .copied()
-            .filter(|spec| spec.starts_with("refs/board/"))
-            .collect();
+        // The critical durable set first: `main`, release tags, and finished task records
+        // (`closed`, `abandoned`). Ephemeral `refs/agents/*` and `refs/board/*` push separately
+        // so a single diverged agent staging ref or Board history on a mirror never blocks `main`
+        // or release tags, while published history is never force-pushed.
+        let critical = critical_specs(carried);
+        let agents_carried = carried.iter().any(|spec| spec.starts_with("refs/agents/"));
+        let board_carried = carried.iter().any(|spec| spec.starts_with("refs/board/"));
         let mut args = vec!["push", "--quiet", "--", url.as_str(), main.as_str()];
         args.extend(&critical);
         let outcome = repo.read(&args);
@@ -161,7 +220,49 @@ pub fn push(repo: &Repo, remote: &str, head: &str) -> Result<(), String> {
             failed.push(url.clone());
             continue;
         }
-        if !board.is_empty() {
+        if agents_carried {
+            let result = (|| -> Result<(usize, Vec<String>), String> {
+                let local_agents = repo.refs_under(&["refs/agents/"])?;
+                let remote_agents = repo.remote_refs(&url, &["refs/agents/*"])?;
+                let (specs, skipped) =
+                    plan_agent_specs(&local_agents, &remote_agents, |anc, tip| {
+                        repo.read(&["merge-base", "--is-ancestor", anc, tip])
+                            .is_ok()
+                    });
+                for chunk in specs.chunks(BOARD_PUSH_CHUNK) {
+                    let mut agent_args = Vec::with_capacity(4 + chunk.len());
+                    agent_args.extend(["push", "--quiet", "--", url.as_str()]);
+                    agent_args.extend(chunk.iter().map(String::as_str));
+                    repo.read(&agent_args)?;
+                }
+                Ok((specs.len(), skipped))
+            })();
+            match result {
+                Ok((pushed, skipped)) => {
+                    if pushed > 0 {
+                        println!(
+                            "{} backup {url}: pushed {pushed} agent ref(s)",
+                            crate::time::now_unix()
+                        );
+                    }
+                    if !skipped.is_empty() {
+                        println!(
+                            "{} backup {url}: skipped {} diverged agent ref(s) ({}; published \
+                             history is never force-pushed)",
+                            crate::time::now_unix(),
+                            skipped.len(),
+                            skipped.join(", ")
+                        );
+                    }
+                }
+                Err(why) => println!(
+                    "{} backup {url}: the agent refs were not pushed (published history is \
+                     never rewritten): {why}",
+                    crate::time::now_unix()
+                ),
+            }
+        }
+        if board_carried {
             let result = (|| -> Result<usize, String> {
                 let local_board = repo.refs_under(&["refs/board/"])?;
                 let remote_board = repo.remote_refs(&url, &["refs/board/*"])?;
@@ -231,5 +332,47 @@ mod tests {
                 "refs/board/items/3:refs/board/items/3".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn critical_and_fetch_specs_isolate_agent_refs() {
+        let carried = super::carried(false);
+        let critical = super::critical_specs(carried);
+        assert!(critical.contains(&"refs/tags/*:refs/tags/*"));
+        assert!(critical.contains(&"refs/closed/*:refs/closed/*"));
+        assert!(critical.contains(&"refs/abandoned/*:refs/abandoned/*"));
+        assert!(!critical.iter().any(|s| s.starts_with("refs/agents/")));
+        assert!(!critical.iter().any(|s| s.starts_with("refs/board/")));
+
+        let fetch = super::fetch_specs(carried);
+        assert!(fetch.contains(&"+refs/agents/*:refs/agents/*".to_owned()));
+        assert!(fetch.contains(&"refs/tags/*:refs/tags/*".to_owned()));
+        assert!(fetch.contains(&"refs/board/*:refs/board/*".to_owned()));
+    }
+
+    #[test]
+    fn plan_agent_specs_pushes_new_and_fast_forward_and_skips_diverged() {
+        let local = vec![
+            ("refs/agents/equal".to_owned(), "111".to_owned()),
+            ("refs/agents/new-agent".to_owned(), "222".to_owned()),
+            ("refs/agents/ff-agent".to_owned(), "444".to_owned()),
+            ("refs/agents/diverged".to_owned(), "666".to_owned()),
+            ("refs/heads/main".to_owned(), "999".to_owned()),
+        ];
+        let remote = vec![
+            ("refs/agents/equal".to_owned(), "111".to_owned()),
+            ("refs/agents/ff-agent".to_owned(), "333".to_owned()),
+            ("refs/agents/diverged".to_owned(), "555".to_owned()),
+        ];
+        let (push, skipped) =
+            super::plan_agent_specs(&local, &remote, |anc, tip| anc == "333" && tip == "444");
+        assert_eq!(
+            push,
+            vec![
+                "refs/agents/ff-agent:refs/agents/ff-agent".to_owned(),
+                "refs/agents/new-agent:refs/agents/new-agent".to_owned(),
+            ]
+        );
+        assert_eq!(skipped, vec!["refs/agents/diverged".to_owned()]);
     }
 }
