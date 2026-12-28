@@ -91,7 +91,7 @@ impl Drop for Lock {
 ///
 /// Line format (append-only):
 /// - current: `<agent_ref> <tip> <word>` where `<word>` is `landed`, `behind`, `failed`,
-///   `speed`, or `push`;
+///   `speed`, `push`, or `host`;
 /// - legacy: `<tip> <word>` (only `behind` is honored from legacy lines so any commit refused
 ///   before per-kind tracking for host speed alone is still re-judged once).
 #[derive(Default)]
@@ -118,7 +118,7 @@ impl DoneLedger {
                         .failed
                         .insert(((*agent_ref).to_owned(), (*tip).to_owned()));
                 }
-                [agent_ref, tip, "speed" | "push"] => {
+                [agent_ref, tip, "speed" | "push" | "host"] => {
                     ledger
                         .retry_told
                         .insert(((*agent_ref).to_owned(), (*tip).to_owned()));
@@ -146,6 +146,17 @@ impl DoneLedger {
         self.retry_told
             .contains(&(agent_ref.to_owned(), tip.to_owned()))
     }
+}
+
+fn is_transient_host_failure(failures: &[(String, String)]) -> bool {
+    failures.iter().any(|(_, detail)| {
+        let lower = detail.to_ascii_lowercase();
+        lower.contains("no space left on device")
+            || lower.contains("(os error 28)")
+            || lower.contains("there is not enough space on the disk")
+            || lower.contains("cannot allocate memory")
+            || lower.contains("(os error 12)")
+    })
 }
 
 fn record_done(path: &Path, agent_ref: &str, tip: &str, word: &str) -> Result<(), String> {
@@ -207,9 +218,10 @@ pub fn land(repo: &Repo, remote: &str, targets: &[String]) -> Result<Option<Vec<
             continue;
         }
         // A functional gate failure on this unchanged `(agent_ref, tip)` was already told once;
-        // wait for a new commit. A host-side speed-only refusal (`speed`) or transient push error
-        // (`push`) is still re-judged so a raised line or quieter host lands it, while suppressing
-        // duplicate Board posts if it still refuses.
+        // wait for a new commit. A host-side speed-only refusal (`speed`), transient push error
+        // (`push`), or host resource exhaustion (`host`, e.g. ENOSPC/ENOMEM) is still re-judged
+        // so a raised line, quieter host, or reclaimed disk lands it, while suppressing duplicate
+        // Board posts if it still refuses.
         if done.skip_failed(&agent_ref, &tip) {
             continue;
         }
@@ -261,15 +273,33 @@ pub fn land(repo: &Repo, remote: &str, targets: &[String]) -> Result<Option<Vec<
                 seconds: gated.seconds,
             });
         } else {
-            // Functional gate failure: tell the agent once for this `(agent_ref, tip)`.
-            record_done(&done_path, &agent_ref, &tip, "failed")?;
-            done.failed.insert((agent_ref.clone(), tip.clone()));
-            outcomes.push(Outcome::Failed {
-                agent_ref,
-                tip,
-                failed: gated.failures(),
-                seconds: gated.seconds,
-            });
+            let failures = gated.failures();
+            if is_transient_host_failure(&failures) {
+                // Host disk/memory exhaustion (e.g. ENOSPC on a cloud lander) is not a functional
+                // defect in the cloud agent's commit: tell the Board once and keep re-judging once
+                // the host frees space.
+                if done.already_told_retry(&agent_ref, &tip) {
+                    continue;
+                }
+                let _ = record_done(&done_path, &agent_ref, &tip, "host");
+                done.retry_told.insert((agent_ref.clone(), tip.clone()));
+                outcomes.push(Outcome::Failed {
+                    agent_ref,
+                    tip,
+                    failed: failures,
+                    seconds: gated.seconds,
+                });
+            } else {
+                // Functional gate failure: tell the agent once for this `(agent_ref, tip)`.
+                record_done(&done_path, &agent_ref, &tip, "failed")?;
+                done.failed.insert((agent_ref.clone(), tip.clone()));
+                outcomes.push(Outcome::Failed {
+                    agent_ref,
+                    tip,
+                    failed: failures,
+                    seconds: gated.seconds,
+                });
+            }
         }
     }
     Ok(Some(outcomes))
@@ -298,7 +328,7 @@ fn checkout(repo: &Repo, git_dir: &Path, tip: &str) -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::DoneLedger;
+    use super::{is_transient_host_failure, DoneLedger};
 
     #[test]
     fn done_ledger_deduplicates_per_agent_and_oid_and_honors_legacy_behind() {
@@ -307,7 +337,8 @@ mod tests {
             2222222222222222222222222222222222222222 failed\n\
             refs/agents/alpha 3333333333333333333333333333333333333333 behind\n\
             refs/agents/alpha 4444444444444444444444444444444444444444 failed\n\
-            refs/agents/alpha 5555555555555555555555555555555555555555 speed\n";
+            refs/agents/alpha 5555555555555555555555555555555555555555 speed\n\
+            refs/agents/alpha 6666666666666666666666666666666666666666 host\n";
         let ledger = DoneLedger::parse(text);
 
         // Legacy 2-column `behind` suppresses stale refs immediately on upgrade.
@@ -363,5 +394,39 @@ mod tests {
             "refs/agents/alpha",
             "5555555555555555555555555555555555555555"
         ));
+
+        // 3-column `host` behaves like `speed`: re-judges once the host recovers without spamming.
+        assert!(!ledger.skip_failed(
+            "refs/agents/alpha",
+            "6666666666666666666666666666666666666666"
+        ));
+        assert!(ledger.already_told_retry(
+            "refs/agents/alpha",
+            "6666666666666666666666666666666666666666"
+        ));
+        assert!(!ledger.skip_behind(
+            "refs/agents/alpha",
+            "6666666666666666666666666666666666666666"
+        ));
+    }
+
+    #[test]
+    fn transient_host_failure_detects_os_disk_and_memory_exhaustion_only() {
+        assert!(is_transient_host_failure(&[(
+            "tests".to_owned(),
+            "error: failed to write file: No space left on device (os error 28)".to_owned(),
+        )]));
+        assert!(is_transient_host_failure(&[(
+            "clippy".to_owned(),
+            "fatal: Cannot allocate memory (os error 12)".to_owned(),
+        )]));
+        assert!(is_transient_host_failure(&[(
+            "tests".to_owned(),
+            "There is not enough space on the disk.".to_owned(),
+        )]));
+        assert!(!is_transient_host_failure(&[(
+            "tests".to_owned(),
+            "test scaleway_enospc_fallback ... FAILED".to_owned(),
+        )]));
     }
 }
