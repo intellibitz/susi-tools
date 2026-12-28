@@ -20,5 +20,13 @@
     ]
   },
   "created_by": "ANTIGRAVITY",
-  "created_unix": 1798445733
+  "created_unix": 1798445733,
+  "reuse": {
+    "checked": [
+      "src/land.rs (DoneLedger retry_told for speed/push)",
+      "src/gates.rs (run_warm failure output)"
+    ],
+    "decision": "reuse-existing",
+    "reason": "Extend existing DoneLedger retry_told bucket in src/land.rs to cover host ENOSPC/ENOMEM errors alongside speed and push."
+  }
 }
