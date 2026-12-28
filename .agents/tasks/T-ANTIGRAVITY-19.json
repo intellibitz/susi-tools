@@ -1,0 +1,24 @@
+{
+  "id": "T-ANTIGRAVITY-19",
+  "title": "Retry cloud commits after transient lander host ENOSPC/ENOMEM failures",
+  "goal": "",
+  "vision": "V-53",
+  "size": "xs",
+  "deps": [],
+  "scope": [
+    "src/land.rs"
+  ],
+  "read": [],
+  "accept": {
+    "cmd": [
+      "cargo",
+      "test",
+      "--offline",
+      "--locked",
+      "--lib",
+      "land::tests"
+    ]
+  },
+  "created_by": "ANTIGRAVITY",
+  "created_unix": 1798445733
+}
