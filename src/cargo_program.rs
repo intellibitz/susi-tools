@@ -601,22 +601,27 @@ mod tests {
     #[test]
     fn parse_and_cover_sccache_basedirs_handles_none_and_multiple_worktrees() {
         assert!(parse_sccache_basedirs("Base directories                (none)\n").is_empty());
-        let parsed = parse_sccache_basedirs(
-            "Cache location                  Local disk: \"C:/cache/sccache\"\n\
-             Base directories                c:/example/agent/demo-repo/, c:/example/agent/wt-1/\n",
-        );
+        let (stats, covered, missing) = if cfg!(windows) {
+            (
+                "Cache location                  Local disk: \"C:/cache/sccache\"\n\
+                 Base directories                c:/example/agent/demo-repo/, c:/example/agent/wt-1/\n",
+                Path::new(r"C:\example\agent\wt-1"),
+                Path::new(r"C:\example\agent\wt-2"),
+            )
+        } else {
+            (
+                "Cache location                  Local disk: \"/cache/sccache\"\n\
+                 Base directories                /example/agent/demo-repo/, /example/agent/wt-1/\n",
+                Path::new("/example/agent/wt-1"),
+                Path::new("/example/agent/wt-2"),
+            )
+        };
+        let parsed = parse_sccache_basedirs(stats);
         assert_eq!(parsed.len(), 2);
-        assert!(sccache_basedirs_cover(
-            &parsed,
-            Path::new(r"C:\example\agent\wt-1"),
-        ));
-        assert!(!sccache_basedirs_cover(
-            &parsed,
-            Path::new(r"C:\example\agent\wt-2"),
-        ));
+        assert!(sccache_basedirs_cover(&parsed, covered));
+        assert!(!sccache_basedirs_cover(&parsed, missing));
 
-        let merged =
-            merge_sccache_basedirs(Path::new(r"C:\example\agent\wt-2"), &parsed, None).unwrap();
+        let merged = merge_sccache_basedirs(missing, &parsed, None).unwrap();
         assert_eq!(std::env::split_paths(&merged).count(), 3);
     }
 

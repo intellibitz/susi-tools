@@ -22,13 +22,17 @@ use std::sync::OnceLock;
 /// Windows.
 #[allow(dead_code)]
 pub fn command() -> Command {
-    let mut cmd = Command::new(path());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        let mut cmd = Command::new(path());
         cmd.creation_flags(0x0800_0000);
+        cmd
     }
-    cmd
+    #[cfg(not(windows))]
+    {
+        Command::new(path())
+    }
 }
 
 /// The program every `git` command of this run starts.

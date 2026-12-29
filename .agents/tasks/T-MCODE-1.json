@@ -17,6 +17,7 @@
       "test",
       "--offline",
       "--test",
+      "integration",
       "speed"
     ]
   },
