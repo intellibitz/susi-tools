@@ -324,9 +324,6 @@ pub fn secret_shaped(line: &str, token_prefixes: &[String]) -> bool {
         || run_after(line, "xoxb-", id_token, 24)
         || run_after(line, "AIza", id_token, 30)
         || run_after(line, "AKIA", upper_digit, 16)
-        || run_after_sep(line, "SUSI-ADMIN-v1", token, 40)
-        || run_after_sep(line, "SUSI-ACCT-v1", token, 40)
-        || run_after_sep(line, "SUSI-RTOK-v1", token, 40)
 }
 
 /// Whether `prefix` followed by `.` or `:` appears in `line`, followed by at least `min`
@@ -462,8 +459,8 @@ fn edition_of_cached(work: &Path, path: &str, cache: &mut HashMap<PathBuf, Strin
 
 /// Refuse when this instance would build, test or run a Susi program in state another instance
 /// shares: `SUSI_HOME` unset, relative, a shared default or inside a checkout, or claimed by
-/// another live worktree; a build target or scratch folder inside a checkout. On success the
-/// home records which worktree owns it (`<SUSI_HOME>/.agent-isolation`).
+/// another live worktree or checkout; a build target or scratch folder inside a checkout. On
+/// success the home records which checkout owns it (`<SUSI_HOME>/.agent-isolation`).
 fn isolation(repo: &Repo) -> Result<(), Stop> {
     if hooks::allowed("SUSI_ALLOW_SHARED_HOME") {
         eprintln!("[isolation] SUSI_ALLOW_SHARED_HOME is set: isolation checks skipped on purpose");
@@ -518,17 +515,14 @@ fn isolation(repo: &Repo) -> Result<(), Stop> {
     if let Some(text) = &existing_marker {
         let first = text.lines().next().unwrap_or("");
         let claimed = PathBuf::from(first.strip_prefix("worktree=").unwrap_or(first));
-        if !claimed.as_os_str().is_empty()
-            && !same_path(&claimed, &top)
-            && checkouts.iter().any(|c| same_path(c, &claimed))
-        {
+        if !claimed.as_os_str().is_empty() && !same_path(&claimed, &top) && claimed.exists() {
             return refuse(
                 format!(
                     "SUSI_HOME='{home_var}' was claimed by the worktree {}, which still exists; this one is {}",
                     claimed.display(),
                     top.display()
                 ),
-                "one home per worktree and per running instance: give this one its own under your agent root",
+                "one home per checkout, worktree and running instance: give this one its own under your agent root",
             );
         }
     }

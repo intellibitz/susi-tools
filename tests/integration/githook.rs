@@ -923,3 +923,64 @@ fn isolation_refuses_a_shared_or_checkout_home_and_one_home_for_two_worktrees() 
         err(&second)
     );
 }
+
+#[test]
+fn isolation_refuses_shared_home_across_separate_clones_and_reclaims_when_deleted() {
+    let fx = Fixture::new("isolation-separate-clones");
+    let clone_a = fx.root.join("clone-a");
+    let clone_b = fx.root.join("clone-b");
+    fx.git(
+        &fx.root,
+        &[
+            "clone",
+            "-q",
+            "--template=",
+            "origin.git",
+            clone_a.to_str().unwrap(),
+        ],
+    );
+    fx.git(
+        &fx.root,
+        &[
+            "clone",
+            "-q",
+            "--template=",
+            "origin.git",
+            clone_b.to_str().unwrap(),
+        ],
+    );
+    let home = fx.root.join("shared-home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let first = fx.hook(
+        &clone_a,
+        &["pre-commit", "--isolation"],
+        "",
+        &[("SUSI_HOME", home.to_str().unwrap())],
+    );
+    assert!(first.status.success(), "{}", err(&first));
+
+    // A separate clone (not a linked worktree) must not reuse a live clone's SUSI_HOME.
+    let second = fx.hook(
+        &clone_b,
+        &["pre-commit", "--isolation"],
+        "",
+        &[("SUSI_HOME", home.to_str().unwrap())],
+    );
+    assert!(!second.status.success());
+    assert!(
+        err(&second).contains("was claimed by the worktree"),
+        "{}",
+        err(&second)
+    );
+
+    // Once the owning clone is removed, the stale marker must not permanently block reuse.
+    std::fs::remove_dir_all(&clone_a).unwrap();
+    let reclaimed = fx.hook(
+        &clone_b,
+        &["pre-commit", "--isolation"],
+        "",
+        &[("SUSI_HOME", home.to_str().unwrap())],
+    );
+    assert!(reclaimed.status.success(), "{}", err(&reclaimed));
+}
